@@ -1,6 +1,24 @@
 # Text to Podcast Agent Skill
 
-An agent skill and workflow that generates high quality, mastered `.m4a` podcast episodes with embeded date, title, artist and description meta data from URLs, PDFs or plain text files. 
+An agent skill and workflow that generates high quality, mastered `.m4a` podcast episodes with embeded date, title, artist and description meta data from URLs, PDFs or plain text files.
+
+## Where Files Live
+
+This skill includes **4 Python scripts** in `scripts/` and **2 LLM prompts** in `assets/`:
+
+| Directory | Contents |
+|-----------|----------|
+| `scripts/` | `web2pdf.py` (URL→PDF), `pdf2txt.py` (PDF→text), `tts.py` (text→speech), `wav2m4a.py` (WAV→M4A) |
+| `assets/` | `reformat-prompt.md` (chrome removal rules), `metadata-prompt.md` (metadata extraction rules) |
+
+When installed via `npx skills add`, these files live in your agent harness's skills directory, for example:
+
+```
+~/.claude/skills/text-to-podcast/scripts/
+~/.claude/skills/text-to-podcast/assets/
+```
+
+The skill instructions (in `SKILL.md`) always reference these paths **relative to the skill directory**, not your project's current directory. If you clone this repo and reference it directly, adjust paths accordingly.
 
 ## Installing
 

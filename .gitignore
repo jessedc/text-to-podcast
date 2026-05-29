@@ -7,4 +7,6 @@
 
 # Personal input documents
 Books-Input/
-articles-input/
+
+# Example output (reference data, not working files)
+examples/

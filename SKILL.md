@@ -9,6 +9,30 @@ compatibility: Requires uv, ffmpeg, espeak-ng, and (only for the URL→PDF step)
 
 Turn a web article or PDF into a sideloadable `.m4a` podcast episode with proper metadata.
 
+## Where This Skill's Files Live
+
+**All paths in this skill (`scripts/`, `assets/`) are relative to the skill's own directory — not your project's current working directory.** When you installed this skill (via `npx skills add` or manually), it lives in your agent harness's skills directory, for example:
+
+```
+~/.claude/skills/text-to-podcast/
+~/.cursor/skills/text-to-podcast/
+~/.pi/agent/skills/text-to-podcast/
+```
+
+Key files:
+- **Scripts:** `scripts/web2pdf.py`, `scripts/pdf2txt.py`, `scripts/tts.py`, `scripts/wav2m4a.py`
+- **Prompts:** `assets/reformat-prompt.md`, `assets/metadata-prompt.md`
+
+When running commands, always use the full path or `cd` into the skill directory first. For example:
+
+```bash
+uv run --script <skill_dir>/scripts/web2pdf.py "$URL"
+# or
+( cd <skill_dir> && uv run --script scripts/web2pdf.py "$URL" )
+```
+
+Replace `<skill_dir>` with the actual path where your agent harness installed the skill. If you cloned this repo directly, use the clone's path.
+
 ## Pipeline
 
 ```
