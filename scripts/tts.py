@@ -91,9 +91,11 @@ def _fade_edges(audio: np.ndarray, fade_ms: float = 15.0) -> np.ndarray:
     return out
 
 
-def synth(text: str, voice: str, speed: float) -> np.ndarray:
+def synth(text: str, voice: str, speed: float):
+    """Yield audio segments one paragraph at a time so the caller can write
+    them to disk incrementally — an hour of float32 audio is ~350 MB, too much
+    to accumulate in memory for book-length inputs."""
     pipeline = KPipeline(lang_code=voice[0])  # 'a' = American English, 'b' = British, etc.
-    segments: list[np.ndarray] = []
     # Split on blank lines so very long inputs don't blow up in one go.
     # Within a paragraph, collapse single newlines to spaces — PDF extraction
     # hard-wraps mid-sentence and Kokoro otherwise reads those as pauses.
@@ -112,11 +114,8 @@ def synth(text: str, voice: str, speed: float) -> np.ndarray:
         ]
         if not para_chunks:
             continue
-        para_audio = _fade_edges(np.concatenate(para_chunks))
-        segments.append(para_audio)
-        segments.append(silence)
-
-    return np.concatenate(segments) if segments else np.zeros(0, dtype=np.float32)
+        yield _fade_edges(np.concatenate(para_chunks))
+        yield silence
 
 
 def main() -> int:
@@ -134,9 +133,12 @@ def main() -> int:
 
     voice = resolve_voice(args.voice)
     text = args.input.read_text(encoding="utf-8")
-    audio = synth(text, voice, args.speed)
-    sf.write(args.output, audio, SAMPLE_RATE)
-    print(f"Wrote {args.output} ({len(audio) / SAMPLE_RATE:.1f}s)", file=sys.stderr)
+    frames = 0
+    with sf.SoundFile(args.output, "w", samplerate=SAMPLE_RATE, channels=1, subtype="PCM_16") as out:
+        for segment in synth(text, voice, args.speed):
+            out.write(segment)
+            frames += len(segment)
+    print(f"Wrote {args.output} ({frames / SAMPLE_RATE:.1f}s)", file=sys.stderr)
     return 0
 
 

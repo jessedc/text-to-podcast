@@ -84,34 +84,41 @@ def main() -> int:
     short_gap = np.zeros(int(SAMPLE_RATE * 0.35), dtype=np.float32)
     turn_gap = np.zeros(int(SAMPLE_RATE * 0.7), dtype=np.float32)
 
-    segments: list[np.ndarray] = []
+    # Write segments to disk as they're synthesized rather than accumulating
+    # them — an hour of float32 audio is ~350 MB, too much for long dialogues.
+    frames = 0
     prev_tag: str | None = None
-    for i, para in enumerate(paras, 1):
-        m = TAG_RE.match(para)
-        if m:
-            tag, text = m.group(1), m.group(2)
-            voice = voice_for_tag.get(tag, default_voice)
-        else:
-            tag, text, voice = "", para, default_voice
-        text = " ".join(text.split())
-        if not text:
-            continue
-        print(f"[{i}/{len(paras)}] ({tag or '-'}/{voice}) {text[:55]}{'…' if len(text) > 55 else ''}",
-              file=sys.stderr)
-        chunks = [
-            a.numpy() if hasattr(a, "numpy") else np.asarray(a)
-            for _, _, a in pipeline_for(voice)(text, voice=voice, speed=args.speed)
-        ]
-        if not chunks:
-            continue
-        if segments:
-            segments.append(turn_gap if tag != prev_tag else short_gap)
-        segments.append(fade_edges(np.concatenate(chunks)))
-        prev_tag = tag
+    started = False
+    with sf.SoundFile(args.output, "w", samplerate=SAMPLE_RATE, channels=1, subtype="PCM_16") as out:
+        for i, para in enumerate(paras, 1):
+            m = TAG_RE.match(para)
+            if m:
+                tag, text = m.group(1), m.group(2)
+                voice = voice_for_tag.get(tag, default_voice)
+            else:
+                tag, text, voice = "", para, default_voice
+            text = " ".join(text.split())
+            if not text:
+                continue
+            print(f"[{i}/{len(paras)}] ({tag or '-'}/{voice}) {text[:55]}{'…' if len(text) > 55 else ''}",
+                  file=sys.stderr)
+            chunks = [
+                a.numpy() if hasattr(a, "numpy") else np.asarray(a)
+                for _, _, a in pipeline_for(voice)(text, voice=voice, speed=args.speed)
+            ]
+            if not chunks:
+                continue
+            if started:
+                gap = turn_gap if tag != prev_tag else short_gap
+                out.write(gap)
+                frames += len(gap)
+            segment = fade_edges(np.concatenate(chunks))
+            out.write(segment)
+            frames += len(segment)
+            started = True
+            prev_tag = tag
 
-    audio = np.concatenate(segments) if segments else np.zeros(0, dtype=np.float32)
-    sf.write(args.output, audio, SAMPLE_RATE)
-    print(f"Wrote {args.output} ({len(audio) / SAMPLE_RATE:.1f}s)", file=sys.stderr)
+    print(f"Wrote {args.output} ({frames / SAMPLE_RATE:.1f}s)", file=sys.stderr)
     return 0
 
 
