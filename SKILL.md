@@ -2,7 +2,7 @@
 name: text-to-podcast
 description: Convert a web article or PDF into an .m4a podcast file with embedded title, artist, description, and date metadata. Use when the user wants to listen to a long article, paper, or document on a podcast player. Pipeline is URL → PDF → text → LLM reformat → speech (WAV) → LLM metadata extraction → M4A.
 license: MIT
-compatibility: Requires uv, ffmpeg, espeak-ng, and (only for the URL→PDF step) docker. Kokoro-82M weights (~315 MB) download to ~/.cache/huggingface on first tts run.
+compatibility: Requires uv, ffmpeg, espeak-ng, and (only for the URL→PDF step) docker. Kokoro-82M weights (~315 MB) download to ~/.cache/huggingface on first tts run; the gotenberg/gotenberg:8 docker image (~700 MB) is pulled on first web2pdf run.
 ---
 
 # text-to-podcast
@@ -220,7 +220,6 @@ Use this decision tree to recover from failures without aborting the pipeline:
 
 ### Step 1 (URL → PDF)
 - **Page loaded blank / timeout** — bump `WAIT_DELAY` to `15s` or `30s`, retry.
-- **Port 3000 conflict** — check if something else is bound to that port; the script may need a fix.
 - **Paywalled or JS-rendered page** — ask the user for a PDF or plain text instead and skip to step 2 or 3.
 
 ### Step 2 (PDF → Text)

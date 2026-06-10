@@ -76,6 +76,9 @@ def main() -> int:
             except (urllib.error.URLError, ConnectionError):
                 pass
             time.sleep(0.5)
+        else:
+            print("error: Gotenberg container never became healthy", file=sys.stderr)
+            return 1
 
         body, content_type = multipart({"url": url, "waitDelay": wait_delay})
         req = urllib.request.Request(
