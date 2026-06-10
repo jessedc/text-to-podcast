@@ -2,7 +2,7 @@
 name: text-to-podcast
 description: Convert a web article or PDF into an .m4a podcast file with embedded title, artist, description, and date metadata. Use when the user wants to listen to a long article, paper, or document on a podcast player. Pipeline is URL → PDF → text → LLM reformat → speech (WAV) → LLM metadata extraction → M4A.
 license: MIT
-compatibility: Requires uv, ffmpeg, espeak-ng, and (only for the URL→PDF step) docker. Kokoro-82M weights (~315 MB) download to ~/.cache/huggingface on first tts run; the gotenberg/gotenberg:8 docker image (~700 MB) is pulled on first web2pdf run.
+compatibility: Requires uv, ffmpeg, espeak-ng, and (only for the URL→PDF fallback) docker. Kokoro-82M weights (~315 MB) download to ~/.cache/huggingface on first tts run; the gotenberg/gotenberg:8 docker image (~700 MB) is pulled on first web2pdf run.
 ---
 
 # text-to-podcast
@@ -20,7 +20,7 @@ Turn a web article or PDF into a sideloadable `.m4a` podcast episode with proper
 ```
 
 Key files:
-- **Scripts:** `scripts/web2pdf.py`, `scripts/pdf2txt.py`, `scripts/checkclean.py`, `scripts/tts.py`, `scripts/tts_multivoice.py`, `scripts/wav2m4a.py`
+- **Scripts:** `scripts/web2txt.py`, `scripts/web2pdf.py`, `scripts/pdf2txt.py`, `scripts/checkclean.py`, `scripts/tts.py`, `scripts/tts_multivoice.py`, `scripts/wav2m4a.py`
 - **Prompts:** `assets/reformat-prompt.md`, `assets/metadata-prompt.md`
 
 When running commands, always use the full path or `cd` into the skill directory first. For example:
@@ -36,13 +36,13 @@ Replace `<skill_dir>` with the actual path where your agent harness installed th
 ## Pipeline
 
 ```
-URL ──► scripts/web2pdf.py ──► .pdf
-                                 │
-                                 ▼
-                          scripts/pdf2txt.py ──► raw .txt
-                                                   │
-                                                   ▼
-                         (LLM applies assets/reformat-prompt.md) ──► clean .txt
+URL ──► scripts/web2txt.py ──────────────────────────────► raw .txt
+ │       (fast path; exits 1 on paywalled / JS-only pages)    │
+ └─────► scripts/web2pdf.py ──► .pdf ──► scripts/pdf2txt.py ──┤
+         (fallback; PDF inputs enter here)                    │
+                                                              ▼
+                         (LLM applies assets/reformat-prompt.md,
+                          verified by scripts/checkclean.py) ──► clean .txt
                                                    │
                           ┌────────────────────────┼────────────────────────┐
                           ▼                                                 ▼
@@ -59,8 +59,8 @@ Use a single `<slug>` derived from the source (article title, author, or date) a
 
 | Stage | File name | Example |
 |-------|-----------|--------|
-| PDF (step 1) | `<slug>.pdf` | `mythical-agent-month.pdf` |
-| Raw text (step 2) | `<slug>.raw.txt` | `mythical-agent-month.raw.txt` |
+| PDF (step 1b, fallback only) | `<slug>.pdf` | `mythical-agent-month.pdf` |
+| Raw text (step 1 or 2) | `<slug>.raw.txt` | `mythical-agent-month.raw.txt` |
 | Clean text (step 3) | `<slug>.clean.txt` | `mythical-agent-month.clean.txt` |
 | WAV (step 4) | `<slug>.wav` | `mythical-agent-month.wav` |
 | Final M4A (step 6) | `<slug>.m4a` | `mythical-agent-month.m4a` |
@@ -71,12 +71,23 @@ After producing the `.m4a`, delete the intermediate `.pdf`, `.raw.txt`, `.clean.
 
 ```sh
 brew install uv ffmpeg espeak-ng
-# docker only needed for step 1 (URL → PDF)
+# docker only needed for the step 1b fallback (URL → PDF)
 ```
 
 ## Steps
 
-### 1. URL → PDF (skip if input is already a PDF or text)
+### 1. URL → raw text (fast path; skip if input is already a PDF or text)
+
+```sh
+uv run --script scripts/web2txt.py <url> [output.raw.txt]
+```
+
+- Extracts the article directly from the HTML — no docker, no PDF round-trip, and far less chrome for step 3 to clean.
+- Prepends discovered title / byline / date as header paragraphs so step 5 can find them.
+- Output defaults to `YYYY-MM-DD-<url-slug>.raw.txt` in the current directory.
+- **Exits 1** when the page can't be fetched or yields too little text (paywall, JS-rendered content). In that case fall back to step 1b.
+
+### 1b. URL → PDF (fallback for JS-heavy or blocked pages)
 
 ```sh
 uv run --script scripts/web2pdf.py <url> [output.pdf]
@@ -85,6 +96,7 @@ uv run --script scripts/web2pdf.py <url> [output.pdf]
 - Output defaults to `YYYY-MM-DD-<url-slug>.pdf` in the current directory.
 - Spins up a throwaway Gotenberg docker container; the container is stopped on exit.
 - For slow / JS-heavy pages, set `WAIT_DELAY=15s` (default `5s`).
+- Continue with step 2 to get raw text.
 
 ### 2. PDF → raw text
 
@@ -193,11 +205,15 @@ Other flags (with sensible defaults):
 ```sh
 URL="https://example.com/posts/the-mythical-agent-month"
 
-uv run --script scripts/web2pdf.py "$URL" article.pdf
-uv run --script scripts/pdf2txt.py article.pdf article.raw.txt
+uv run --script scripts/web2txt.py "$URL" article.raw.txt
+# fallback if web2txt exits 1:
+#   uv run --script scripts/web2pdf.py "$URL" article.pdf
+#   uv run --script scripts/pdf2txt.py article.pdf article.raw.txt
 
 # Step 3: agent applies assets/reformat-prompt.md to article.raw.txt
 #         and writes article.clean.txt
+
+uv run --script scripts/checkclean.py article.raw.txt article.clean.txt
 
 uv run --script scripts/tts.py article.clean.txt article.wav
 
