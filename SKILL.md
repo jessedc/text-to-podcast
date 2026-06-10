@@ -42,10 +42,11 @@ Use a single `<slug>` derived from the source (article title, author, or date) a
 | PDF (step 1b, fallback only) | `<slug>.pdf` | `mythical-agent-month.pdf` |
 | Raw text (step 1 or 2) | `<slug>.raw.txt` | `mythical-agent-month.raw.txt` |
 | Clean text (step 3) | `<slug>.clean.txt` | `mythical-agent-month.clean.txt` |
+| TTS text (step 3b, only if expansions were needed) | `<slug>.tts.txt` | `mythical-agent-month.tts.txt` |
 | WAV (step 4) | `<slug>.wav` | `mythical-agent-month.wav` |
 | Final M4A (step 6) | `<slug>.m4a` | `mythical-agent-month.m4a` |
 
-After producing the `.m4a`, delete the intermediate `.pdf`, `.raw.txt`, `.clean.txt`, and `.wav` files unless the user asks to keep them.
+After producing the `.m4a`, delete the intermediate `.pdf`, `.raw.txt`, `.clean.txt`, `.tts.txt`, and `.wav` files unless the user asks to keep them.
 
 ## Prerequisites
 
@@ -106,10 +107,28 @@ uv run --script scripts/checkclean.py <name>.raw.txt <name>.clean.txt
 
 This fails (exit 1) if the clean text contains words not present in the raw text (the model rewrote something) or retains less than half of the raw words (silent truncation). On failure, redo the reformat for the offending region; on a low-retention warning for a chrome-heavy page, eyeball what was dropped. The check can't catch reordering, so also spot-check that a few body sentences match the input verbatim.
 
+### 3b. Speech-friendly expansion (optional; only when the text needs it)
+
+TTS reads abbreviations literally, so `190GW` comes out as "one hundred ninety G W". After `checkclean.py` passes, scan the clean text for unit abbreviations and initialisms that would trip up the voice and expand them — **only where the expansion is completely obvious**. Write the result to `<slug>.tts.txt` and synthesize from that file in step 4; leave `<slug>.clean.txt` untouched (it stays the faithful text for metadata extraction, and expansions would fail `checkclean.py`, which is why this pass runs after it).
+
+Expand (examples):
+- Units glued to numbers: `190GW` → `190 gigawatts`, `35ms` → `35 milliseconds`, `4TB` → `4 terabytes`.
+- Symbols: `~50` → `about 50`, `&` → `and`, `±` → `plus or minus`.
+- Initialisms that read better as words: `YoY` → `year over year`, `Q1 2028` → `the first quarter of 2028`.
+
+Do NOT touch:
+- Acronyms that are fine spoken as letters or words and names that are meant that way: `AI`, `CEO`, `GPU`, `NASA`, product and company names.
+- Anything where the expansion is a guess rather than a certainty — when in doubt, leave it verbatim.
+- Any other wording. This pass changes only the expanded tokens, nothing else.
+
+Verify the pass did only what it claims: `diff <slug>.clean.txt <slug>.tts.txt` and confirm every change is an intended expansion. If nothing needed expanding, skip the file and synthesize from `<slug>.clean.txt` directly.
+
 ### 4. Text → WAV (speech synthesis)
 
+Synthesize from `<slug>.tts.txt` if step 3b produced one, otherwise from `<slug>.clean.txt`:
+
 ```sh
-uv run --script scripts/tts.py <clean.txt> <output.wav> [--voice VOICE] [--speed 1.0]
+uv run --script scripts/tts.py <clean.txt or tts.txt> <output.wav> [--voice VOICE] [--speed 1.0]
 ```
 
 - `--voice` accepts a convenience **alias** or a **full voice id**:
