@@ -20,7 +20,7 @@ Turn a web article or PDF into a sideloadable `.m4a` podcast episode with proper
 ```
 
 Key files:
-- **Scripts:** `scripts/web2pdf.py`, `scripts/pdf2txt.py`, `scripts/tts.py`, `scripts/tts_multivoice.py`, `scripts/wav2m4a.py`
+- **Scripts:** `scripts/web2pdf.py`, `scripts/pdf2txt.py`, `scripts/checkclean.py`, `scripts/tts.py`, `scripts/tts_multivoice.py`, `scripts/wav2m4a.py`
 - **Prompts:** `assets/reformat-prompt.md`, `assets/metadata-prompt.md`
 
 When running commands, always use the full path or `cd` into the skill directory first. For example:
@@ -104,7 +104,15 @@ The prompt's hard rules:
 - PDF column-wrap line breaks within a paragraph are joined into one line.
 - Section headings are placed on their own line with blank lines above and below.
 
-Spot-check that body sentences in the output match the input verbatim.
+**Long inputs: reformat in chunks.** Reproducing a whole document verbatim in one pass is the most truncation-prone step in the pipeline. If the raw text is long (roughly > 3,000 words), split it at paragraph boundaries into chunks of ~2,000–3,000 words, apply the prompt to each chunk separately, and concatenate the results with a blank line between chunks.
+
+**Then verify the output mechanically** — never trust the reformat unchecked:
+
+```sh
+uv run --script scripts/checkclean.py <name>.raw.txt <name>.clean.txt
+```
+
+This fails (exit 1) if the clean text contains words not present in the raw text (the model rewrote something) or retains less than half of the raw words (silent truncation). On failure, redo the reformat for the offending region; on a low-retention warning for a chrome-heavy page, eyeball what was dropped. The check can't catch reordering, so also spot-check that a few body sentences match the input verbatim.
 
 ### 4. Text → WAV (speech synthesis)
 
