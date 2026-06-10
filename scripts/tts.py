@@ -8,7 +8,7 @@
 # ]
 # ///
 """
-Kokoro-82B text-to-speech.
+Kokoro-82M text-to-speech.
 
 Usage:
     uv run --script tts.py input.txt out.wav [--voice af_heart] [--speed 1.0]
