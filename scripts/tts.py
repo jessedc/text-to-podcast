@@ -91,6 +91,14 @@ def _fade_edges(audio: np.ndarray, fade_ms: float = 15.0) -> np.ndarray:
     return out
 
 
+def _is_heading(para: str) -> bool:
+    # Mirrors the reformat prompt's heading rule: a short capitalized line
+    # (1-10 words) with no sentence-final punctuation. A longer pause before
+    # one marks the section break the way a human narrator would.
+    words = para.split()
+    return 0 < len(words) <= 10 and para[-1] not in ".?!…" and (para[0].isupper() or para[0].isdigit())
+
+
 def synth(text: str, voice: str, speed: float):
     """Yield audio segments one paragraph at a time so the caller can write
     them to disk incrementally — an hour of float32 audio is ~350 MB, too much
@@ -100,22 +108,28 @@ def synth(text: str, voice: str, speed: float):
     # Within a paragraph, collapse single newlines to spaces — PDF extraction
     # hard-wraps mid-sentence and Kokoro otherwise reads those as pauses.
     paragraphs = [" ".join(p.split()) for p in text.split("\n\n") if p.strip()]
-    silence = np.zeros(int(SAMPLE_RATE * 0.4), dtype=np.float32)
+    para_gap = np.zeros(int(SAMPLE_RATE * 0.4), dtype=np.float32)
+    heading_gap = np.zeros(int(SAMPLE_RATE * 0.9), dtype=np.float32)
 
+    started = False
     for i, para in enumerate(paragraphs, 1):
         print(f"[{i}/{len(paragraphs)}] {para[:60]}{'…' if len(para) > 60 else ''}", file=sys.stderr)
         # Concatenate this paragraph's chunks into one continuous span, then fade
         # only its outer edges. The intra-paragraph chunks are meant to be
         # seamless speech, so we don't fade between them — only at the paragraph
-        # boundary, where the 0.4 s pause would otherwise create a click.
+        # boundary, where the pause would otherwise create a click.
         para_chunks = [
             audio.numpy() if hasattr(audio, "numpy") else np.asarray(audio)
             for _, _, audio in pipeline(para, voice=voice, speed=speed)
         ]
         if not para_chunks:
             continue
+        if started:
+            yield heading_gap if _is_heading(para) else para_gap
         yield _fade_edges(np.concatenate(para_chunks))
-        yield silence
+        started = True
+    if started:
+        yield para_gap  # brief tail so playback doesn't cut off abruptly
 
 
 def main() -> int:
