@@ -20,7 +20,7 @@ Turn a web article or PDF into a sideloadable `.m4a` podcast episode with proper
 ```
 
 Key files:
-- **Scripts:** `scripts/web2pdf.py`, `scripts/pdf2txt.py`, `scripts/tts.py`, `scripts/wav2m4a.py`
+- **Scripts:** `scripts/web2pdf.py`, `scripts/pdf2txt.py`, `scripts/tts.py`, `scripts/tts_multivoice.py`, `scripts/wav2m4a.py`
 - **Prompts:** `assets/reformat-prompt.md`, `assets/metadata-prompt.md`
 
 When running commands, always use the full path or `cd` into the skill directory first. For example:
@@ -109,13 +109,42 @@ Spot-check that body sentences in the output match the input verbatim.
 ### 4. Text → WAV (speech synthesis)
 
 ```sh
-uv run --script scripts/tts.py <clean.txt> <output.wav> [--voice female|male] [--speed 1.0]
+uv run --script scripts/tts.py <clean.txt> <output.wav> [--voice VOICE] [--speed 1.0]
 ```
 
-- `female` → `af_heart` (American female, warm) — default
-- `male` → `bm_george` (British male)
+- `--voice` accepts a convenience **alias** or a **full voice id**:
+  - `female` → `af_heart` (American female, warm) — this is the default
+  - `male` → `bm_george` (British male)
+  - any full Kokoro id works too, e.g. `af_bella`, `am_michael`, `bf_emma`, `bm_lewis`. The id prefix encodes language+gender (`a`=American, `b`=British; `f`=female, `m`=male). Run `uv run --script scripts/tts.py -h` 's error path or read `VOICES` in `scripts/tts.py` for the full list.
 - First run downloads the Kokoro-82M weights (~315 MB).
 - The script splits on blank lines, so very long inputs stream paragraph by paragraph.
+
+**Dialogue transcripts — offer multiple voices.** If the input is a conversation with two or more speakers (interview Q&A, panel, podcast script, screenplay — typically marked by repeated speaker labels like `Interviewer:` / `Candidate:`, `Host:` / `Guest:`, or character names), a single narrator reads every turn in the same voice, which is flat and hard to follow. **Detect this and ask the user** whether they'd like a multi-voice rendering before synthesizing — confirm the voice assignment too (e.g. "Interviewer = British female `bf_emma`, Candidate = British male `bm_george`?"). If they want one voice, just use `tts.py` as above. If they want multiple voices, use `scripts/tts_multivoice.py` (see step 4b). When producing a multi-voice version alongside an existing single-voice file, write it to a distinct output name (e.g. `<slug>-2voice.m4a`) so you don't overwrite the other.
+
+### 4b. Text → WAV with multiple voices (dialogue transcripts only)
+
+Tag each blank-line-separated paragraph with a speaker tag in square brackets, then map each tag to a voice:
+
+```sh
+uv run --script scripts/tts_multivoice.py <tagged.txt> <output.wav> \
+  --voice INTERVIEWER=female \
+  --voice CANDIDATE=male \
+  [--default-voice af_heart] [--speed 1.0]
+```
+
+Input format (drop the spoken `Interviewer:`/`Candidate:` labels — the distinct voices carry that; an untagged paragraph uses `--default-voice`):
+
+```
+[INTERVIEWER] Walk me through a time you set the strategy for a team you owned.
+
+[CANDIDATE] The strategy was a clear build-versus-buy call. My team was tasked with…
+```
+
+- `--voice TAG=VOICE` is repeatable; `VOICE` takes the same aliases / ids as `tts.py`.
+- A slightly longer pause is inserted on each speaker change so turns are easy to follow.
+- Voices may span languages — the script builds one Kokoro pipeline per language code on demand.
+
+The output WAV then continues through steps 5–6 unchanged.
 
 ### 5. LLM metadata extraction
 
@@ -180,7 +209,8 @@ uv run --script scripts/wav2m4a.py article.wav article.m4a \
 - **`docker` not found / refusing to start** — only needed for step 1. If you already have a PDF or text, skip web2pdf entirely.
 - **`ffmpeg` not found** — `brew install ffmpeg`.
 - **Page loaded blank in step 1** — bump `WAIT_DELAY` (e.g. `WAIT_DELAY=15s uv run --script scripts/web2pdf.py …`).
-- **Robotic prosody** — try `--voice male` or nudge `--speed` down to `0.95`.
+- **Robotic prosody** — try a different `--voice` (e.g. `male`, or a specific id like `bm_lewis`) or nudge `--speed` down to `0.95`.
+- **`--voice` rejected / "Unknown voice"** — pass an alias (`female`/`male`) or a full Kokoro id (e.g. `af_heart`, `bm_george`). Aliases are resolved in `scripts/tts.py`; the full id list is the `VOICES` table in that file.
 - **Out of memory on long inputs** — the TTS script splits on blank lines; if a single paragraph is still too big, break it up in the cleaned text file.
 - **`title` or `artist` missing from JSON** — re-run step 5 with a longer excerpt that includes the byline and date, or fall back to manual values when invoking `wav2m4a.py`.
 
@@ -203,6 +233,7 @@ Use this decision tree to recover from failures without aborting the pipeline:
 ### Step 4 (Text → WAV)
 - **TTS OOM or crash on a paragraph** — split that paragraph in the `.clean.txt` file with a blank line, then retry.
 - **Kokoro model download fails** — check internet connectivity; the weights (~315 MB) are cached at `~/.cache/huggingface` so retries pick up where they left off.
+- **Multi-voice: a tag came out in the wrong/default voice** — that tag wasn't passed via `--voice TAG=VOICE`, or the bracketed tag in the text doesn't match (tags are case-sensitive and must be the first thing on the paragraph, e.g. `[CANDIDATE] …`).
 
 ### Step 5 (Metadata Extraction)
 - **`date` missing or unparseable** — substitute today's date in `YYYY-MM-DD` form.

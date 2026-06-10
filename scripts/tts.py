@@ -59,6 +59,22 @@ VOICES = [
 ]
 DEFAULT_VOICE = "af_heart"
 
+# Convenience aliases so callers can say --voice female / --voice male without
+# memorizing the full voice-id table. These resolve to a full id below.
+VOICE_ALIASES = {"female": "af_heart", "male": "bm_george"}
+
+
+def resolve_voice(name: str) -> str:
+    """Map an alias (female/male) or a full voice id to a valid voice id."""
+    if name in VOICE_ALIASES:
+        return VOICE_ALIASES[name]
+    if name in VOICES:
+        return name
+    raise SystemExit(
+        f"Unknown voice {name!r}. Use an alias ({', '.join(VOICE_ALIASES)}) "
+        f"or a full voice id (e.g. af_heart, bm_george). Full list: {', '.join(VOICES)}"
+    )
+
 
 def _fade_edges(audio: np.ndarray, fade_ms: float = 15.0) -> np.ndarray:
     # Ramp the first/last few ms to zero so the segment starts and ends on a
@@ -107,12 +123,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Kokoro TTS: text file → wav")
     ap.add_argument("input", type=Path, help="Input text file (UTF-8)")
     ap.add_argument("output", type=Path, help="Output .wav path")
-    ap.add_argument("--voice", choices=VOICES, default=DEFAULT_VOICE, metavar="VOICE")
+    ap.add_argument(
+        "--voice",
+        default=DEFAULT_VOICE,
+        metavar="VOICE",
+        help="Alias (female/male) or full voice id (e.g. af_heart, bm_george). Default: af_heart.",
+    )
     ap.add_argument("--speed", type=float, default=1.0)
     args = ap.parse_args()
 
+    voice = resolve_voice(args.voice)
     text = args.input.read_text(encoding="utf-8")
-    audio = synth(text, args.voice, args.speed)
+    audio = synth(text, voice, args.speed)
     sf.write(args.output, audio, SAMPLE_RATE)
     print(f"Wrote {args.output} ({len(audio) / SAMPLE_RATE:.1f}s)", file=sys.stderr)
     return 0
