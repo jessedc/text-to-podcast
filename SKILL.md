@@ -1,6 +1,6 @@
 ---
 name: text-to-podcast
-description: Convert a web article or PDF into an .m4a podcast file with embedded title, artist, description, and date metadata. Use when the user wants to listen to a long article, paper, or document on a podcast player. Pipeline is URL → PDF → text → LLM reformat → speech (WAV) → LLM metadata extraction → M4A.
+description: Convert a web article or PDF into an .m4a podcast file with embedded title, artist, description, and date metadata. Use when the user wants to listen to a long article, paper, or document on a podcast player. Pipeline is URL or PDF → text → LLM reformat → speech (WAV) → LLM metadata extraction → M4A.
 license: MIT
 compatibility: Requires uv, ffmpeg, espeak-ng, and (only for the URL→PDF fallback) docker. Kokoro-82M weights (~315 MB) download to ~/.cache/huggingface on first tts run; the gotenberg/gotenberg:8 docker image (~700 MB) is pulled on first web2pdf run.
 ---
@@ -11,27 +11,7 @@ Turn a web article or PDF into a sideloadable `.m4a` podcast episode with proper
 
 ## Where This Skill's Files Live
 
-**All paths in this skill (`scripts/`, `assets/`) are relative to the skill's own directory — not your project's current working directory.** When you installed this skill (via `npx skills add` or manually), it lives in your agent harness's skills directory, for example:
-
-```
-~/.claude/skills/text-to-podcast/
-~/.cursor/skills/text-to-podcast/
-~/.pi/agent/skills/text-to-podcast/
-```
-
-Key files:
-- **Scripts:** `scripts/web2txt.py`, `scripts/web2pdf.py`, `scripts/pdf2txt.py`, `scripts/checkclean.py`, `scripts/tts.py`, `scripts/tts_multivoice.py`, `scripts/wav2m4a.py`
-- **Prompts:** `assets/reformat-prompt.md`, `assets/metadata-prompt.md`
-
-When running commands, always use the full path or `cd` into the skill directory first. For example:
-
-```bash
-uv run --script <skill_dir>/scripts/web2pdf.py "$URL"
-# or
-( cd <skill_dir> && uv run --script scripts/web2pdf.py "$URL" )
-```
-
-Replace `<skill_dir>` with the actual path where your agent harness installed the skill. If you cloned this repo directly, use the clone's path.
+All `scripts/` and `assets/` paths below are relative to this skill's own directory — wherever your agent harness installed it (e.g. `~/.claude/skills/text-to-podcast/`) or where you cloned the repo — **not** the current working directory. Prefix every command with that path: `uv run --script <skill_dir>/scripts/web2txt.py "$URL"`.
 
 ## Pipeline
 
@@ -229,44 +209,39 @@ uv run --script scripts/wav2m4a.py article.wav article.m4a \
 
 ## Troubleshooting
 
-- **`espeak-ng` not found** — Kokoro needs it for phonemization. `brew install espeak-ng`.
-- **`docker` not found / refusing to start** — only needed for step 1. If you already have a PDF or text, skip web2pdf entirely.
-- **`ffmpeg` not found** — `brew install ffmpeg`.
-- **Page loaded blank in step 1** — bump `WAIT_DELAY` (e.g. `WAIT_DELAY=15s uv run --script scripts/web2pdf.py …`).
-- **Robotic prosody** — try a different `--voice` (e.g. `male`, or a specific id like `bm_lewis`) or nudge `--speed` down to `0.95`.
-- **`--voice` rejected / "Unknown voice"** — pass an alias (`female`/`male`) or a full Kokoro id (e.g. `af_heart`, `bm_george`). Aliases are resolved in `scripts/tts.py`; the full id list is the `VOICES` table in that file.
-- **Out of memory on long inputs** — the TTS script splits on blank lines; if a single paragraph is still too big, break it up in the cleaned text file.
-- **`title` or `artist` missing from JSON** — re-run step 5 with a longer excerpt that includes the byline and date, or fall back to manual values when invoking `wav2m4a.py`.
+Recover in place — don't abort the pipeline.
 
-## What to Do When Things Break
+**Setup**
+- **`espeak-ng` not found** (Kokoro needs it for phonemization) or **`ffmpeg` not found** — `brew install espeak-ng ffmpeg`.
+- **`docker` not found / refusing to start** — only needed for the step 1b fallback; with a PDF or text in hand, skip it entirely.
 
-Use this decision tree to recover from failures without aborting the pipeline:
+**Step 1 (URL → text / PDF)**
+- **web2txt exits 1** (fetch failed, paywall, JS-rendered) — fall back to step 1b. If that also fails, ask the user for a PDF or plain text and start at step 2 or 3.
+- **Page loaded blank / timeout in step 1b** — bump `WAIT_DELAY` (e.g. `WAIT_DELAY=15s uv run --script scripts/web2pdf.py …`, up to `30s`), retry.
 
-### Step 1 (URL → PDF)
-- **Page loaded blank / timeout** — bump `WAIT_DELAY` to `15s` or `30s`, retry.
-- **Paywalled or JS-rendered page** — ask the user for a PDF or plain text instead and skip to step 2 or 3.
-
-### Step 2 (PDF → Text)
+**Step 2 (PDF → text)**
 - **Corrupt or password-protected PDF** — ask the user to re-export or provide a different file.
-- **Empty output** — the PDF may have embedded images only (no selectable text); ask the user for an alternative source.
+- **Empty output** — the PDF may be images only (no selectable text); ask for an alternative source.
 
-### Step 3 (LLM Reformat)
-- **LLM refuses or hallucinates** — re-run with a smaller excerpt of the raw text first as a test. If the agent still struggles, manually remove obvious chrome and retry.
+**Step 3 (LLM reformat)**
+- **`checkclean.py` fails** — redo the reformat for the offending region, chunked as described in step 3. If it keeps failing, manually strip the obvious chrome and retry.
 
-### Step 4 (Text → WAV)
-- **TTS OOM or crash on a paragraph** — split that paragraph in the `.clean.txt` file with a blank line, then retry.
-- **Kokoro model download fails** — check internet connectivity; the weights (~315 MB) are cached at `~/.cache/huggingface` so retries pick up where they left off.
+**Step 4 (text → WAV)**
+- **Robotic prosody** — try a different `--voice` (e.g. `male`, or a specific id like `bm_lewis`) or nudge `--speed` down to `0.95`.
+- **`--voice` rejected / "Unknown voice"** — pass an alias (`female`/`male`) or a full Kokoro id; the full list is the `VOICES` table in `scripts/tts.py`.
+- **OOM or crash on a paragraph** — the script splits on blank lines; break the offending paragraph up in the `.clean.txt` file and retry.
+- **Kokoro model download fails** — check connectivity; the weights cache at `~/.cache/huggingface`, so retries pick up where they left off.
 - **Multi-voice: a tag came out in the wrong/default voice** — that tag wasn't passed via `--voice TAG=VOICE`, or the bracketed tag in the text doesn't match (tags are case-sensitive and must be the first thing on the paragraph, e.g. `[CANDIDATE] …`).
 
-### Step 5 (Metadata Extraction)
+**Step 5 (metadata extraction)**
 - **`date` missing or unparseable** — substitute today's date in `YYYY-MM-DD` form.
-- **`title` or `artist` missing** — re-run with a longer excerpt that includes the byline, or use manual fallback values in step 6.
-- **`description` is too generic** — ask the agent to focus on the article's main thesis or unique angle.
+- **`title` or `artist` missing** — re-run with a longer excerpt that includes the byline, or pass manual values in step 6.
+- **`description` too generic** — refocus on the article's main thesis or unique angle.
 
-### Step 6 (WAV → M4A)
+**Step 6 (WAV → M4A)**
 - **ffmpeg fails** — check disk space, lower `--bitrate` (e.g. `96k`), or try `--no-master` to isolate whether the mastering chain is the cause.
-- **Description too long for inline flag** — write it to `<slug>.desc.txt` and use `--description-file` (threshold: 500 characters).
+- **Description over 500 characters** — write it to `<slug>.desc.txt` and use `--description-file`.
 
-### General
-- **Want to inspect intermediate files** — don't delete them after step 6; they're useful for debugging.
-- **Want to skip the whole pipeline** — you can start at any step. If the user provides a PDF, begin at step 2. If they provide plain text, begin at step 3.
+**General**
+- Debugging? Keep the intermediate files instead of deleting them after step 6.
+- You can start at any step: PDF in hand → step 2; plain text → step 3.
