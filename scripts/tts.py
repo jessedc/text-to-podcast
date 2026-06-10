@@ -92,11 +92,17 @@ def _fade_edges(audio: np.ndarray, fade_ms: float = 15.0) -> np.ndarray:
 
 
 def _is_heading(para: str) -> bool:
-    # Mirrors the reformat prompt's heading rule: a short capitalized line
-    # (1-10 words) with no sentence-final punctuation. A longer pause before
-    # one marks the section break the way a human narrator would.
+    # A line with no sentence-final punctuation that is either short (the
+    # reformat prompt's 1-10 word heading rule) or title-cased — some authors
+    # write sentence-length headings. A longer pause before one marks the
+    # section break the way a human narrator would.
     words = para.split()
-    return 0 < len(words) <= 10 and para[-1] not in ".?!…" and (para[0].isupper() or para[0].isdigit())
+    if not words or len(words) > 25 or para[-1] in ".?!…:;,":
+        return False
+    if len(words) <= 10 and (para[0].isupper() or para[0].isdigit()):
+        return True
+    alpha = [w for w in words if w[0].isalpha()]
+    return bool(alpha) and sum(w[0].isupper() for w in alpha) / len(alpha) >= 0.7
 
 
 def synth(text: str, voice: str, speed: float):
