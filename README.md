@@ -4,11 +4,11 @@ An agent skill and workflow that generates high quality, mastered `.m4a` podcast
 
 ## Where Files Live
 
-This skill includes **4 Python scripts** in `scripts/` and **2 LLM prompts** in `assets/`:
+This skill includes **7 Python scripts** in `scripts/` and **2 LLM prompts** in `assets/`:
 
 | Directory | Contents |
 |-----------|----------|
-| `scripts/` | `web2pdf.py` (URL→PDF), `pdf2txt.py` (PDF→text), `tts.py` (text→speech), `wav2m4a.py` (WAV→M4A) |
+| `scripts/` | `web2txt.py` (URL→text), `web2pdf.py` (URL→PDF fallback), `pdf2txt.py` (PDF→text), `checkclean.py` (reformat verification), `tts.py` (text→speech), `tts_multivoice.py` (dialogue→speech), `wav2m4a.py` (WAV→M4A) |
 | `assets/` | `reformat-prompt.md` (chrome removal rules), `metadata-prompt.md` (metadata extraction rules) |
 
 When installed via `npx skills add`, these files live in your agent harness's skills directory, for example:
@@ -36,9 +36,9 @@ Alternatively, you can clone this repository or download a release and install i
 brew install uv ffmpeg espeak-ng
 ```
 
-`docker` is required for the URL → PDF step. If you start from a PDF or plain text, you can skip it.
+`docker` is only required for the URL → PDF fallback used on paywalled or JS-heavy pages; the direct HTML extraction fast path and PDF / plain-text inputs don't need it.
 
-Kokoro-82M voice weights (~315 MB) are downloaded to `~/.cache/huggingface` on the first TTS run.
+Kokoro-82M voice weights (~315 MB) are downloaded to `~/.cache/huggingface` on the first TTS run. The `gotenberg/gotenberg:8` docker image (~700 MB) is pulled on the first `web2pdf.py` run.
 
 ## Using this skill
 
@@ -48,12 +48,12 @@ The skill is called Text to Podcast, and can be triggered in Claude Code:
 
 The skill walks the agent through a six-step pipeline:
 
-1. **URL → PDF** — Renders the page with a throwaway Gotenberg container
+1. **URL → raw text** — Extracts the article straight from the HTML (fast path). Falls back to rendering the page with a throwaway Gotenberg container (1b) plus PDF text extraction (2) for paywalled or JS-heavy pages
 2. **PDF → raw text** — Extracts text from the PDF
-3. **LLM reformat** — Strips page chrome and rejoins column-wrap line breaks while preserving body prose verbatim
-4. **Text → WAV** — Synthesises speech with Kokoro-82M (multiple voices available)
+3. **LLM reformat** — Strips page chrome and rejoins column-wrap line breaks while preserving body prose verbatim, then verifies the result mechanically with `checkclean.py`
+4. **Text → WAV** — Synthesises speech with Kokoro-82M; dialogue transcripts can be rendered with a distinct voice per speaker
 5. **LLM metadata extraction** — Pulls a `{title, artist, description, date}` JSON object from the cleaned text
-6. **WAV → M4A** — Packages the audio with metadata for podcast players
+6. **WAV → M4A** — Masters the audio to podcast loudness and packages it with metadata for podcast players
 
 If you already have a PDF, start at step 2. If you already have plain text, start at step 3.
 
@@ -63,12 +63,15 @@ You can also trigger the skill using natural language:
 
 ## How It Works
 
-Four Python scripts (run with `uv`, dependencies declared inline via PEP 723):
+Seven Python scripts (run with `uv`, dependencies declared inline via PEP 723):
 
+- **`scripts/web2txt.py`** — Extracts an article from a URL straight to text with [trafilatura](https://trafilatura.readthedocs.io/), prepending the discovered title, byline, and date. Exits 1 on paywalled or JS-rendered pages so the agent falls back to the PDF route.
 - **`scripts/web2pdf.py`** — Renders a URL to PDF using a throwaway [Gotenberg](https://gotenberg.dev/) docker container. Supports a `WAIT_DELAY` env var for slow / JS-heavy pages.
 - **`scripts/pdf2txt.py`** — Extracts plain text from a PDF.
-- **`scripts/tts.py`** — Synthesises speech with the [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) TTS model. Splits on blank lines to stream long inputs paragraph by paragraph.
-- **`scripts/wav2m4a.py`** — Encodes WAV to M4A with `ffmpeg` and embeds title, artist, album, date, description, and genre metadata.
+- **`scripts/checkclean.py`** — Verifies the LLM reformat: fails if the cleaned text contains words absent from the raw text (rewriting) or retains too little of it (silent truncation).
+- **`scripts/tts.py`** — Synthesises speech with the [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) TTS model. Streams audio to disk paragraph by paragraph and pauses longer before section headings.
+- **`scripts/tts_multivoice.py`** — Renders dialogue transcripts (`[HOST]` / `[GUEST]`-tagged paragraphs) with a distinct voice per speaker.
+- **`scripts/wav2m4a.py`** — Masters the audio (voice EQ, compression, two-pass loudness normalization to −16 LUFS) and encodes WAV to M4A with `ffmpeg`, embedding title, artist, album, date, description, and genre metadata.
 
 The two LLM-driven steps (reformat and metadata extraction) are handled by the agent itself, using the prompts in `assets/`:
 
@@ -83,20 +86,24 @@ The two LLM-driven steps (reformat and metadata extraction) are handled by the a
 
 > Convert the cleaned-up article in `article.clean.txt` to speech using the male voice.
 
+> Turn this interview transcript into a podcast with a different voice for each speaker.
+
 > Generate the cover-text metadata for this article and package the WAV I already have into an M4A.
 
 ## Troubleshooting
 
 - **`espeak-ng` not found** — Kokoro needs it for phonemization. `brew install espeak-ng`.
-- **`docker` not found** — only needed for step 1. If you already have a PDF or text, skip `web2pdf.py` entirely.
+- **`docker` not found** — only needed for the URL → PDF fallback. If `web2txt.py` succeeds, or you already have a PDF or text, it's never used.
 - **`ffmpeg` not found** — `brew install ffmpeg`.
-- **Page loaded blank in step 1** — bump `WAIT_DELAY` (e.g. `WAIT_DELAY=15s uv run --script scripts/web2pdf.py …`).
+- **Page loaded blank in the PDF fallback** — bump `WAIT_DELAY` (e.g. `WAIT_DELAY=15s uv run --script scripts/web2pdf.py …`).
 - **Robotic prosody** — try `--voice male` or nudge `--speed` down to `0.95`.
-- **Out of memory on long inputs** — the TTS script splits on blank lines; if a single paragraph is still too big, break it up in the cleaned text file.
+
+The per-step recovery guide lives in [SKILL.md](SKILL.md#troubleshooting).
 
 ## Acknowledgements
 
 - [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad — the TTS model that does the heavy lifting in `scripts/tts.py`.
+- [trafilatura](https://trafilatura.readthedocs.io/) — the article extractor behind `scripts/web2txt.py`.
 - [Gotenberg](https://gotenberg.dev/) — the headless Chromium / LibreOffice service that `scripts/web2pdf.py` drives for URL → PDF rendering.
 
 ## License
