@@ -340,13 +340,21 @@ def test_ingest_text_copies(tmp_path):
     assert (tmp_path / "slug.raw.txt").read_text() == "plain text here"
 
 
-def test_verify_ok_advances_to_scan_expansions():
+def test_verify_ok_advances_to_apply_expansions():
     runner = FakeRunner()
     runner.behaviors["checkclean.py"] = FakeRunner.ok
     out = podcast.verify("a.raw.txt", "a.clean.txt", slug="a", runner=runner)
     assert out["ok"] is True
     assert out["next"]["action"] == "cli"
-    assert "scan-expansions" in out["next"]["command"]
+    assert "apply-expansions" in out["next"]["command"]
+
+
+def test_verify_derives_slug_from_clean_when_none():
+    runner = FakeRunner()
+    runner.behaviors["checkclean.py"] = FakeRunner.ok
+    out = podcast.verify("a.raw.txt", "a.clean.txt", runner=runner)
+    assert out["slug"] == "a"
+    assert "apply-expansions a" in out["next"]["command"]
 
 
 def test_verify_fail_points_back_to_reformat():
@@ -558,6 +566,8 @@ def test_plan_url_input(monkeypatch):
         "reformat",
         "verify",
         "expand",
+        "expand-verify",
+        "detect-dialogue",
         "tts",
         "metadata",
         "assemble",
@@ -565,8 +575,9 @@ def test_plan_url_input(monkeypatch):
     assert out["stages"][1]["kind"] == "llm"
     assert out["stages"][2]["kind"] == "cli"
     assert out["stages"][3]["name"] == "expand"
-    assert out["stages"][3]["kind"] == "llm"  # expansion is mandatory, not optional
-    assert out["stages"][5]["kind"] == "llm"
+    assert out["stages"][3]["kind"] == "cli"  # expansion is deterministic now
+    assert out["stages"][3]["then"] == "podcast.py verify-expansions " + out["slug"]
+    assert out["stages"][7]["kind"] == "llm"  # metadata
     assert out["next"]["action"] == "cli"
     assert "fetch" in out["next"]["command"]
 
@@ -602,3 +613,252 @@ def test_plan_proceeds_when_only_docker_missing(monkeypatch):
     out = podcast.plan("https://example.com/post")
     assert out.get("ok", True) is True
     assert out["next"]["action"] == "cli"  # docker optional → not blocked
+
+
+# ─── scan_expansions offsets ─────────────────────────────────────────────
+
+
+def test_scan_expansions_emits_offsets_for_apply():
+    text = "We hit 190GW and 35ms."
+    cands = podcast.scan_expansions(text)
+    by_match = {c["match"]: c for c in cands}
+    assert by_match["190GW"]["start"] == text.index("190GW")
+    assert by_match["190GW"]["end"] == text.index("190GW") + len("190GW")
+    assert by_match["35ms"]["start"] == text.index("35ms")
+
+
+# ─── Paths.tagged / tags_json ─────────────────────────────────────────────
+
+
+def test_paths_tagged_and_tags_json():
+    p = podcast.paths("x", "/tmp")
+    assert p.tags_json.name == "x.tags.json"
+    assert p.tagged.name == "x.tagged.txt"
+
+
+# ─── apply_expansions ────────────────────────────────────────────────────
+
+
+def test_apply_expansions_applies_all_candidates(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("We hit 190GW and 35ms.")
+    out = podcast.apply_expansions("x", tmp_path)
+    assert out["stage"] == "tts"
+    assert out["applied"] == 2
+    assert p.tts.read_text() == "We hit 190 gigawatts and 35 milliseconds."
+    assert out["next"]["command"] == "podcast.py verify-expansions x"
+
+
+def test_apply_expansions_no_candidates_writes_verbatim_copy(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("Plain prose, nothing tricky.")
+    out = podcast.apply_expansions("x", tmp_path)
+    assert out["applied"] == 0
+    assert p.tts.read_text() == "Plain prose, nothing tricky."
+
+
+def test_apply_expansions_missing_clean_fails(tmp_path):
+    out = podcast.apply_expansions("x", tmp_path)
+    assert out["ok"] is False
+    assert "not found" in out["reason"]
+
+
+# ─── verify_expansions ──────────────────────────────────────────────────────
+
+
+def test_verify_expansions_pass_when_match(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("190GW and Q1 2028.")
+    podcast.apply_expansions("x", tmp_path)
+    out = podcast.verify_expansions("x", tmp_path)
+    assert out["ok"] is True
+    assert "detect-dialogue" in out["next"]["command"]
+
+
+def test_verify_expansions_fail_when_tts_diverges(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("190GW here.")
+    podcast.apply_expansions("x", tmp_path)
+    # tamper
+    p.tts.write_text("Someone edited this.")
+    out = podcast.verify_expansions("x", tmp_path)
+    assert out["ok"] is False
+    assert "diverges" in out["reason"]
+    assert "apply-expansions" in out["next"]["hint"]
+
+
+def test_verify_expansions_missing_files_fail(tmp_path):
+    out = podcast.verify_expansions("x", tmp_path)
+    assert out["ok"] is False
+
+
+# ─── tag_dialogue ──────────────────────────────────────────────────────────
+
+
+ALL_LABELED = (
+    "Interviewer: Q1?\n\n"
+    "Candidate: A1.\n\n"
+    "Interviewer: Q2?\n\n"
+    "Candidate: A2.\n\n"
+    "Interviewer: Q3?\n\n"
+    "Candidate: A3."
+)
+
+
+WITH_HOLES = (
+    "Interviewer: Q1?\n\n"
+    "Candidate: A1.\n\n"
+    "An unlabeled paragraph — this becomes a hole.\n\n"
+    "Interviewer: Q2?\n\n"
+    "Candidate: A2."
+)
+
+
+def test_tag_dialogue_no_holes_when_all_labeled(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text(ALL_LABELED)
+    out = podcast.tag_dialogue("x", tmp_path)
+    assert out["dialogue"] is True
+    assert out["holes"] == []
+    assert out["next"]["action"] == "cli"
+    assert out["next"]["command"] == "podcast.py merge-tags x"
+    payload = json.loads(p.tags_json.read_text())
+    assert payload["speakers"] == ["Interviewer", "Candidate"]
+    assert all(a["speaker"] != "?" for a in payload["assignments"])
+
+
+def test_tag_dialogue_records_holes_for_unlabeled_paragraphs(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text(WITH_HOLES)
+    out = podcast.tag_dialogue("x", tmp_path)
+    assert out["dialogue"] is True
+    assert out["holes"] == [2]
+    assert out["next"]["action"] == "llm-tag-dialogue"
+    assert out["next"]["then"] == "podcast.py merge-tags x"
+    payload = json.loads(p.tags_json.read_text())
+    assert payload["assignments"][2]["speaker"] == "?"
+    assert "text_preview" in payload["assignments"][2]
+
+
+def test_tag_dialogue_fails_when_not_dialogue(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("Just an article, nothing to tag here.")
+    out = podcast.tag_dialogue("x", tmp_path)
+    assert out["ok"] is False
+    assert "not dialogue" in out["reason"]
+
+
+def test_tag_dialogue_prefers_tts_txt_as_source(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.tts.write_text(ALL_LABELED)  # expanded source
+    podcast.tag_dialogue("x", tmp_path)
+    payload = json.loads(p.tags_json.read_text())
+    assert payload["source"].endswith("x.tts.txt")
+
+
+def test_tag_dialogue_missing_source_fails(tmp_path):
+    out = podcast.tag_dialogue("x", tmp_path)
+    assert out["ok"] is False
+
+
+# ─── merge_tags ─────────────────────────────────────────────────────────────
+
+
+def test_merge_tags_writes_tagged_file_with_known_speakers(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text(ALL_LABELED)
+    podcast.tag_dialogue("x", tmp_path)
+    out = podcast.merge_tags("x", tmp_path)
+    assert out["produced"] == [str(p.tagged)]
+    text = p.tagged.read_text()
+    # Every paragraph begins with a [SPEAKER] tag; no `Speaker:` labels remain.
+    for para in text.split("\n\n"):
+        if not para.strip():
+            continue
+        assert para.startswith("[")
+        assert not podcast._SPEAKER_RE.match(para)
+    assert "[Interviewer] Q1?" in text
+    assert "[Candidate] A1." in text
+
+
+def test_merge_tags_fails_when_holes_unfilled(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text(WITH_HOLES)
+    podcast.tag_dialogue("x", tmp_path)  # leaves index 2 as "?"
+    out = podcast.merge_tags("x", tmp_path)
+    assert out["ok"] is False
+    assert "?" in out["reason"]
+    assert "fill every" in out["next"]["hint"]
+
+
+def test_merge_tags_fills_after_llm_assigns_holes(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text(WITH_HOLES)
+    podcast.tag_dialogue("x", tmp_path)
+    # simulate the LLM filling the single hole
+    payload = json.loads(p.tags_json.read_text())
+    payload["assignments"][2]["speaker"] = "Interviewer"
+    p.tags_json.write_text(json.dumps(payload), encoding="utf-8")
+    out = podcast.merge_tags("x", tmp_path)
+    assert out.get("ok", True) is True
+    assert "[Interviewer] An unlabeled" in p.tagged.read_text()
+
+
+def test_merge_tags_missing_tags_json_fails(tmp_path):
+    out = podcast.merge_tags("x", tmp_path)
+    assert out["ok"] is False
+
+
+# ─── verify_tags ──────────────────────────────────────────────────────────
+
+
+def test_verify_tags_emits_multivoice_argv(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text(ALL_LABELED)
+    podcast.tag_dialogue("x", tmp_path)
+    podcast.merge_tags("x", tmp_path)
+    out = podcast.verify_tags("x", tmp_path)
+    assert out["ok"] is True
+    cmd = out["next"]["command"]
+    assert "tts_multivoice.py" in cmd
+    assert "--voice Interviewer=female" in cmd
+    assert "--voice Candidate=male" in cmd
+    assert str(p.tagged) in cmd
+    assert str(p.wav) in cmd
+
+
+def test_verify_tags_rejects_unknown_speaker(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    # Build a tags.json + tagged.txt by hand where tagged.txt uses a speaker
+    # not in the known speakers set. (merge_tags would refuse to write this,
+    # so we simulate the bad state directly.)
+    p.tags_json.write_text(
+        json.dumps(
+            {
+                "speakers": ["Interviewer", "Candidate"],
+                "suggested_voices": {"Interviewer": "female", "Candidate": "male"},
+                "source": str(p.clean),
+                "assignments": [{"index": 0, "speaker": "Interviewer"}],
+            }
+        )
+    )
+    p.tagged.write_text("[Ghost] this speaker is not in the known set.\n")
+    out = podcast.verify_tags("x", tmp_path)
+    assert out["ok"] is False
+    assert "unknown speaker" in out["reason"]
+
+
+def test_verify_tags_rejects_residual_label(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text(ALL_LABELED)
+    podcast.tag_dialogue("x", tmp_path)
+    podcast.merge_tags("x", tmp_path)
+    # hand-edit the tagged file to reintroduce a Speaker: label
+    p.tagged.write_text("[Interviewer] Interviewer: still labelled here")
+    out = podcast.verify_tags("x", tmp_path)
+    assert out["ok"] is False
+
+
+def test_verify_tags_missing_tagged_fails(tmp_path):
+    out = podcast.verify_tags("x", tmp_path)
+    assert out["ok"] is False

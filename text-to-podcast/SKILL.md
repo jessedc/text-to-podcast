@@ -1,6 +1,6 @@
 ---
 name: text-to-podcast
-description: Turn a web article or PDF into a .m4a podcast episode with proper metadata. Use when the user wants to convert a URL, PDF, or plain text into a spoken podcast audio file. The pipeline is orchestrated by scripts/podcast.py (the deterministic spine — input classification, slug, file naming, fallback wiring, chunking, dialogue/expansion detection, TTS-source selection, date/description fixup, assembly, cleanup) with the LLM handling only the three text transforms: reformat, speech-friendly expansion, and metadata extraction.
+description: Turn a web article or PDF into a .m4a podcast episode with proper metadata. Use when the user wants to convert a URL, PDF, or plain text into a spoken podcast audio file. The pipeline is orchestrated by scripts/podcast.py (the deterministic spine — input classification, slug, file naming, fallback wiring, chunking, dialogue/expansion detection AND application, multivoice tag building, TTS-source selection, date/description fixup, assembly, cleanup) with the LLM handling only the three text slots: reformat, multivoice tag-hole assignment (conditional), and metadata extraction.
 ---
 
 # text-to-podcast
@@ -17,14 +17,14 @@ All `scripts/` and `assets/` paths below are relative to this skill's own direct
 
 ## How the pipeline is split
 
-Deterministic orchestration lives in **`scripts/podcast.py`**; the LLM does only the three text-processing transforms. `podcast.py` owns input classification, slug derivation, file naming, the web2txt→web2pdf+pdf2txt fallback, chunking, dialogue/expansion *detection*, TTS-source selection, date/description fixup, assembly, and cleanup. It never makes a judgment call about text.
+Deterministic orchestration lives in **`scripts/podcast.py`**; the LLM only fills three text slots. `podcast.py` owns input classification, slug derivation, file naming, the web2txt→web2pdf+pdf2txt fallback, chunking, dialogue/expansion *detection* and *application*, multivoice tag building, TTS-source selection, date/description fixup, assembly, and cleanup. It never makes a judgment call about text — including which expansions to apply (the closed-set maps are the sole authority) and how to map speakers to voices.
 
 Every `podcast.py` subcommand prints one JSON **state envelope** to stdout whose `next` field tells you exactly what to run next:
 
 ```json
 {"slug": "...", "stage": "raw|chunked|clean|verified|tts|wav|m4a|done",
  "produced": ["<slug>.raw.txt"],
- "next": {"action": "cli|llm-reformat|llm-expand|llm-metadata|human|done",
+ "next": {"action": "cli|llm-reformat|llm-tag-dialogue|llm-metadata|human|done",
           "command": "...", "prompt": "assets/reformat-prompt.md",
           "inputs": [...], "output": "...", "then": "..."}}
 ```
@@ -32,10 +32,12 @@ Every `podcast.py` subcommand prints one JSON **state envelope** to stdout whose
 **`next.action` is the contract:**
 - `cli` → run `next.command` yourself.
 - `llm-reformat` → apply `next.prompt` to `next.inputs`, write `next.output`, then run `next.then`.
-- `llm-expand` → apply speech-friendly expansions (see "Speech-friendly expansion" below) → `<slug>.tts.txt`, then `pick-tts-source`.
+- `llm-tag-dialogue` → fill every `speaker: "?"` slot in `next.inputs` (`<slug>.tags.json`) from the speakers list (a constrained choice, not a free-form rewrite); write back to `next.output`, then run `next.then`. Only fires when dialogue is detected AND at least one paragraph has no leading `Speaker:` label.
 - `llm-metadata` → apply `next.prompt` to `next.inputs` → `<slug>.meta.json`, then run `assemble` once the WAV exists.
-- `human` → ask the user (only for multi-voice confirmation).
+- `human` → ask the user (only for multi-voice voice-map confirmation).
 - `done` → the `.m4a` exists.
+
+There is no `llm-expand` action — speech-friendly expansion is fully deterministic (`apply-expansions` + `verify-expansions`). If you notice a TTS-unfriendly token the scanner missed, **report it to the user; do not expand it yourself.** Extending the closed-set maps in `podcast.py` is the only sanctioned way to add coverage.
 
 `podcast.py --help` is fully self-documenting — read it for the command list, the envelope spec, and a worked example. Each subcommand also has its own `--help`.
 
@@ -52,11 +54,15 @@ If `plan` returns `ok: false` with `next.action: human`, install the missing pre
 
 Then loop: run the `cli`/`human`/`done` actions directly; for the `llm-*` actions, do the text transform described below and write the named output file, then run `next.then`. The envelope always names the prompt, the input files, the output file, and the follow-up command — you never re-derive them.
 
-### Entering mid-pipeline
+### Routing
 
-`plan` classifies the input and tells you where to start. If the user already has a PDF, `plan` routes to `ingest`; plain text also routes to `ingest` (which copies it to `<slug>.raw.txt`). You can also jump straight to a subcommand if you know the state (e.g. `podcast.py verify <slug>.raw.txt <slug>.clean.txt` after a manual reformat).
+Hand `plan` whatever the user gave you — URL, PDF, or pasted text. It classifies the input (`classify_input`) and picks the first subcommand: URLs go to `fetch`, PDFs and plain text both go to `ingest` (which copies text to `<slug>.raw.txt`). You never pick the entry point yourself.
 
-## The three LLM steps
+### Jumping in mid-pipeline
+
+Normally you run `plan` and let it tell you where to start. The exception: if the user already has intermediate artifacts on disk (e.g. they reformatted `<slug>.clean.txt` by hand), you can skip `plan` and call the subcommand directly — e.g. `podcast.py verify <slug>.raw.txt <slug>.clean.txt`. Only do this when the state is known and complete; otherwise fall back to `plan`.
+
+## The LLM steps
 
 These are the only places judgment is applied. Everything else is `podcast.py`.
 
@@ -78,25 +84,9 @@ The prompt's hard rules:
 uv run --script scripts/podcast.py verify <slug>.raw.txt <slug>.clean.txt
 ```
 
-This wraps `scripts/checkclean.py`, which fails (exit 1) if the clean text contains words not present in the raw (the model rewrote something) or retains less than half of the raw words (silent truncation). On failure the envelope points back at `llm-reformat` for the offending region. The check can't catch reordering, so also spot-check that a few body sentences match the input verbatim.
+This wraps `scripts/checkclean.py`, which fails (exit 1) if the clean text contains words not present in the raw (the model rewrote something) or retains less than half of the raw words (silent truncation). On failure the envelope points back at `llm-reformat` for the offending region. The check can't catch reordering, so also spot-check that a few body sentences match the input verbatim. On success, the envelope routes straight to `apply-expansions` (deterministic) — no LLM step.
 
-### 2. Speech-friendly expansion (`llm-expand`)
-
-This step always runs — it is not optional. TTS reads abbreviations literally, so `190GW` comes out as "one hundred ninety G W". After `verify` passes:
-
-```sh
-uv run --script scripts/podcast.py scan-expansions <slug>.clean.txt
-```
-
-This deterministically finds TTS-unfriendly tokens (units glued to numbers like `190GW`/`35ms`/`4TB`, `Q1 2028`, `YoY`/`MoM`/`QoQ`, `~50`, `&`, `±`) and emits candidates with line numbers and suggested expansions. Apply the expansions — **only where the expansion is completely obvious** — and write the result to `<slug>.tts.txt`. Leave `<slug>.clean.txt` untouched (it's the faithful text for metadata; expansions would fail `checkclean`, which is why this pass runs after it).
-
-Expand (examples): `190GW` → `190 gigawatts`, `35ms` → `35 milliseconds`, `~50` → `about 50`, `&` → `and`, `±` → `plus or minus`, `YoY` → `year over year`, `Q1 2028` → `the first quarter of 2028`.
-
-Do NOT touch: acronyms fine spoken as letters or words and names meant that way (`AI`, `CEO`, `GPU`, `NASA`, product/company names); anything where the expansion is a guess; any other wording — this pass changes only the expanded tokens.
-
-Verify the pass did only what it claims: `diff <slug>.clean.txt <slug>.tts.txt` and confirm every change is an intended expansion. If there are no candidates, write `<slug>.tts.txt` as a verbatim copy of `<slug>.clean.txt` (empty `diff`) — the pass always runs, so the pipeline always synthesizes from `<slug>.tts.txt`. Then run `podcast.py detect-dialogue <slug>.clean.txt`.
-
-### 3. Metadata extraction (`llm-metadata`)
+### 2. Metadata extraction (`llm-metadata`)
 
 Read `assets/metadata-prompt.md` and apply it to `<slug>.clean.txt`. The model returns a single JSON object:
 
@@ -108,22 +98,50 @@ Write it to `<slug>.meta.json`. `podcast.py assemble` (and `finalize-metadata`) 
 
 Run `podcast.py finalize-metadata <slug>` to preview the exact `wav2m4a.py` argv before assembly.
 
-## Multi-voice dialogues
+## Deterministic phase: speech-friendly expansion
 
-For interview Q&A, panels, podcasts, screenplays — anything with repeated speaker labels — a single narrator is flat. Detect this deterministically:
+This runs between reformat and TTS, but the LLM has no role here. TTS reads abbreviations literally, so `190GW` comes out as "one hundred ninety G W". `podcast.py` detects and applies the expansions wholesale:
+
+```sh
+uv run --script scripts/podcast.py apply-expansions <slug>    # → <slug>.tts.txt
+uv run --script scripts/podcast.py verify-expansions <slug>  # → next=detect-dialogue
+```
+
+`apply-expansions` scans `<slug>.clean.txt` with the closed-set maps in `podcast.py` (units glued to numbers like `190GW`/`35ms`/`4TB`, `Q1 2028`, `YoY`/`MoM`/`QoQ`, `~50`, `&`, `±`) and writes `<slug>.tts.txt` with every candidate applied. When there are no candidates, `<slug>.tts.txt` is a verbatim copy of `<slug>.clean.txt`, so downstream always reads `<slug>.tts.txt`. `<slug>.clean.txt` is left untouched — it's the faithful text for metadata; expansions would fail `checkclean`, which is why this pass runs after `verify`.
+
+`verify-expansions` recomputes the expected `<slug>.tts.txt` from `<slug>.clean.txt` and compares byte for byte. Any divergence means the file was touched after `apply-expansions` wrote it — re-run `apply-expansions` and re-verify.
+
+**Inspection only:** `podcast.py scan-expansions <slug>.clean.txt` prints the candidate list without writing anything. Use it to audit what would change. It does not write `<slug>.tts.txt` and is never a pipeline step.
+
+**The closed-set maps are the sole authority on what expands.** Tokens not in the maps (`AI`, `CEO`, `GPU`, `NASA`, product/company names, currency glued to numbers, dates, percentages) are not expanded. If you notice a token that should be, report it to the user — extending the maps in `podcast.py` is the fix. Do not hand-edit `<slug>.tts.txt` to expand things the scanner missed; `verify-expansions` will reject the divergence.
+
+## Branch: multi-voice dialogues
+
+For interview Q&A, panels, podcasts, screenplays — anything with repeated `Speaker:` labels — a single narrator is flat. The pipeline branches after `verify-expansions`:
 
 ```sh
 uv run --script scripts/podcast.py detect-dialogue <slug>.clean.txt
 ```
 
-It returns `dialogue: true` with the speakers and a suggested voice map (first speaker→`female`, second→`male`), and `next.action: human`. **Confirm the assignment with the user** (e.g. "Interviewer = British female `bf_emma`, Candidate = British male `bm_george`?"). If they want one voice, just run `pick-tts-source` and `tts.py`. If multi-voice, tag each blank-line-separated paragraph with a speaker tag in square brackets (drop the spoken `Interviewer:` labels — the distinct voices carry that) and run:
+When `dialogue: false`, the envelope routes straight to `pick-tts-source` (single-voice); this section does not apply. When `dialogue: true`, the envelope's `next.action` is `human` with the suggested voice map (first speaker→`female`, second→`male`). **Confirm the assignment with the user** (e.g. "Interviewer = British female `bf_emma`, Candidate = British male `bm_george`?"). If they want one voice, run `pick-tts-source <slug>` and the single-voice `tts.py` command. Otherwise proceed to deterministic tagging:
 
 ```sh
-uv run --script scripts/tts_multivoice.py <tagged.txt> <output.wav> \
-  --voice INTERVIEWER=female --voice CANDIDATE=male [--default-voice af_heart] [--speed 1.0]
+uv run --script scripts/podcast.py tag-dialogue <slug>    # → <slug>.tags.json
 ```
 
-Input format:
+`tag-dialogue` splits `<slug>.tts.txt` (or `<slug>.clean.txt` if no tts.txt) into blank-line paragraphs and writes `<slug>.tags.json`. Each entry is `{index, speaker}` for paragraphs whose leading `Label:` matches a detected speaker, or `{index, speaker: "?", text_preview}` for everything else. The envelope's `holes` field lists the indices that need a speaker.
+
+- **No holes** → the envelope's `next.action` is `cli` → `merge-tags`. The LLM is not invoked.
+- **Holes present** → `next.action` is `llm-tag-dialogue`. **Your only edit is to replace each `speaker: "?"` in `<slug>.tags.json` with one of the known speakers** (use `text_preview` for context). You don't rewrite paragraphs, you don't touch `<slug>.tagged.txt`, you don't transcribe voice ids. Then run:
+
+```sh
+uv run --script scripts/podcast.py merge-tags <slug>   # → <slug>.tagged.txt
+uv run --script scripts/podcast.py verify-tags <slug>    # → prints the tts_multivoice.py command
+```
+
+`merge-tags` validates that no `?` remains, strips leading `Speaker:` labels, prepends `[SPEAKER]` per paragraph, and writes `<slug>.tagged.txt`. `verify-tags` asserts every paragraph has a known-speaker tag with no residual labels and emits the ready-to-run `tts_multivoice.py` argv — the voice map comes from `<slug>.tags.json`, not from this prose, so you never transcribe voice ids.
+
+Run the printed command (the output WAV is `<slug>.wav`). Input format:
 
 ```
 [INTERVIEWER] Walk me through a time you set the strategy for a team you owned.
@@ -131,20 +149,24 @@ Input format:
 [CANDIDATE] The strategy was a clear build-versus-buy call. My team was tasked with…
 ```
 
-`--voice TAG=VOICE` is repeatable; `VOICE` takes the same aliases/ids as `tts.py`. When producing a multi-voice version alongside a single-voice file, write to a distinct name (e.g. `<slug>-2voice.m4a`). The output WAV then continues through `finalize-metadata`/`assemble` unchanged.
+When producing a multi-voice version alongside a single-voice file, write to a distinct name (e.g. `<slug>-2voice.m4a`). The output WAV then continues through `finalize-metadata`/`assemble` unchanged.
 
 ## Text → WAV (speech synthesis)
 
+**Single-voice path** (when `detect-dialogue` returned `dialogue: false`):
+
 ```sh
 uv run --script scripts/podcast.py pick-tts-source <slug>
-# → prints the exact tts.py command (synthesizes from <slug>.tts.txt, always produced by the expansion pass)
+# → prints the exact tts.py command (synthesizes from <slug>.tts.txt, always produced by apply-expansions)
 ```
 
-Run the printed command. `tts.py` flags:
+**Multi-voice path:** `verify-tags` already emitted the `tts_multivoice.py` argv (see "Branch: multi-voice dialogues" above). You don't call `pick-tts-source` in this case.
+
+Run the printed command. `tts.py` / `tts_multivoice.py` flags:
 
 - `--voice` accepts an **alias** (`female`→`af_heart` default, `male`→`bm_george`) or a **full Kokoro id** (`af_bella`, `am_michael`, `bf_emma`, `bm_lewis`, …). The id prefix encodes language+gender (`a`=American, `b`=British; `f`=female, `m`=male). Run `uv run --script scripts/tts.py -h` or read `VOICES` in `scripts/tts.py` for the full list.
 - `--speed` (default `1.0`).
-- First run downloads the Kokoro-82M weights (~315 MB). The script splits on blank lines, so very long inputs stream paragraph by paragraph.
+- First run downloads the Kokoro-82M weights (~315 MB). The scripts split on blank lines, so very long inputs stream paragraph by paragraph.
 
 ## Final assembly
 
@@ -153,7 +175,7 @@ uv run --script scripts/podcast.py assemble <slug>           # deletes intermedi
 uv run --script scripts/podcast.py assemble <slug> --keep    # keep them for debugging
 ```
 
-This runs `scripts/wav2m4a.py` with the finalized metadata. By default it **masters** the audio: a voice EQ/compression chain plus two-pass loudness normalization to −16 LUFS (Apple Podcasts / EBU R128) with a −1.5 dBTP true-peak ceiling, then a 48 kHz resample. See the module docstring in `scripts/wav2m4a.py` for the full chain. Pass `--no-master` to `wav2m4a.py` only if you bypass `assemble` and encode untouched. After producing the `.m4a`, intermediates (`.pdf`, `.raw.txt`, `.clean.txt`, `.tts.txt`, `.wav`, `.desc.txt`, `.meta.json`, and any chunk files) are deleted unless `--keep` is set.
+This runs `scripts/wav2m4a.py` with the finalized metadata. By default it **masters** the audio: a voice EQ/compression chain plus two-pass loudness normalization to −16 LUFS (Apple Podcasts / EBU R128) with a −1.5 dBTP true-peak ceiling, then a 48 kHz resample. See the module docstring in `scripts/wav2m4a.py` for the full chain. Pass `--no-master` to `wav2m4a.py` only if you bypass `assemble` and encode untouched. After producing the `.m4a`, intermediates (`.pdf`, `.raw.txt`, `.clean.txt`, `.tts.txt`, `.tags.json`, `.tagged.txt`, `.wav`, `.desc.txt`, `.meta.json`, and any chunk files) are deleted unless `--keep` is set.
 
 ## File naming
 
@@ -163,7 +185,9 @@ All intermediate files are derived from a single `<slug>` that `podcast.py` owns
 |-------|------|
 | Raw text | `<slug>.raw.txt` (chunked: `<slug>.raw.NNN.txt`) |
 | Clean text | `<slug>.clean.txt` (chunked: `<slug>.clean.NNN.txt`) |
-| TTS text (only if expanded) | `<slug>.tts.txt` |
+| TTS text (always, post-expansion) | `<slug>.tts.txt` |
+| Multi-voice tag slots (conditional) | `<slug>.tags.json` |
+| Multi-voice tagged text (conditional) | `<slug>.tagged.txt` |
 | WAV | `<slug>.wav` |
 | Metadata JSON | `<slug>.meta.json` |
 | Long description | `<slug>.desc.txt` |
@@ -184,11 +208,12 @@ uv run --script "$S/scripts/podcast.py" fetch "$URL"
 
 # (LLM) apply assets/reformat-prompt.md → <slug>.clean.txt
 uv run --script "$S/scripts/podcast.py" verify "<slug>.raw.txt" "<slug>.clean.txt"
-# → next.action=cli (scan-expansions)
+# → next.action=cli (apply-expansions)
 
-uv run --script "$S/scripts/podcast.py" scan-expansions "<slug>.clean.txt"
-# → candidates, next.action=llm-expand
-# (LLM) apply the obvious expansions → <slug>.tts.txt (verbatim copy of <slug>.clean.txt if no candidates)
+uv run --script "$S/scripts/podcast.py" apply-expansions "<slug>"
+# → <slug>.tts.txt (deterministic; verbatim copy of <slug>.clean.txt if no candidates)
+uv run --script "$S/scripts/podcast.py" verify-expansions "<slug>"
+# → next.action=cli (detect-dialogue)
 
 uv run --script "$S/scripts/podcast.py" detect-dialogue "<slug>.clean.txt"
 # → dialogue:false, next=cli (pick-tts-source)
@@ -214,7 +239,7 @@ Recover in place — don't abort the pipeline. `podcast.py` commands exit non-ze
 
 **Step 3 (reformat)** — `verify` fails → redo the reformat for the offending region (chunked if needed), re-`verify`. If it keeps failing, manually strip the obvious chrome and retry.
 
-**Step 4 (TTS)** — robotic prosody → different `--voice` (e.g. `male`, or `bm_lewis`) or `--speed 0.95`. `--voice` rejected → use an alias or full Kokoro id. OOM on a paragraph → break that paragraph up in the `.clean.txt` and retry. Multi-voice: a tag came out in the wrong voice → the bracketed tag didn't match a `--voice TAG=VOICE` (tags are case-sensitive, must be first on the paragraph).
+**Step 4 (TTS)** — robotic prosody → different `--voice` (e.g. `male`, or `bm_lewis`) or `--speed 0.95`. `--voice` rejected → use an alias or full Kokoro id. OOM on a paragraph → break that paragraph up in the `.clean.txt` and retry (then re-run `apply-expansions`). Multi-voice: if `verify-tags` rejects `<slug>.tagged.txt`, re-run `merge-tags`; if a tag came out in the wrong voice despite `verify-tags` passing, the bracketed tag didn't match the `--voice TAG=VOICE` arg `verify-tags` emitted (tags are case-sensitive, must be first on the paragraph) — re-confirm the voice map with the user and re-run `tag-dialogue`.
 
 **Step 5 (metadata)** — `date` missing → `assemble` substitutes today automatically. `title`/`artist` missing → re-run the metadata prompt with a longer excerpt including the byline, or edit `<slug>.meta.json` manually before `assemble`.
 
