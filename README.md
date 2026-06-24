@@ -4,18 +4,19 @@ An agent skill and workflow that generates high quality, mastered `.m4a` podcast
 
 ## Where Files Live
 
-This skill includes **7 Python scripts** in `scripts/` and **2 LLM prompts** in `assets/`:
+The skill itself lives in the [`text-to-podcast/`](text-to-podcast/) subdirectory of this repo, which contains **7 Python scripts** in `text-to-podcast/scripts/` and **2 LLM prompts** in `text-to-podcast/assets/`:
 
 | Directory | Contents |
 |-----------|----------|
-| `scripts/` | `web2txt.py` (URL→text), `web2pdf.py` (URL→PDF fallback), `pdf2txt.py` (PDF→text), `checkclean.py` (reformat verification), `tts.py` (text→speech), `tts_multivoice.py` (dialogue→speech), `wav2m4a.py` (WAV→M4A) |
-| `assets/` | `reformat-prompt.md` (chrome removal rules), `metadata-prompt.md` (metadata extraction rules) |
+| `text-to-podcast/scripts/` | `web2txt.py` (URL→text), `web2pdf.py` (URL→PDF fallback), `pdf2txt.py` (PDF→text), `checkclean.py` (reformat verification), `tts.py` (text→speech), `tts_multivoice.py` (dialogue→speech), `wav2m4a.py` (WAV→M4A) |
+| `text-to-podcast/assets/` | `reformat-prompt.md` (chrome removal rules), `metadata-prompt.md` (metadata extraction rules) |
+| `text-to-podcast/SKILL.md` | The agent skill instructions (frontmatter + pipeline steps) |
 
 When installed via `npx skills add`, these files live in your agent harness's skills directory, for example:
 
 ```
-~/.claude/skills/text-to-podcast/scripts/
-~/.claude/skills/text-to-podcast/assets/
+~/.agents/skills/text-to-podcast/scripts/
+~/.agents/skills/text-to-podcast/assets/
 ```
 
 The skill instructions (in `SKILL.md`) always reference these paths **relative to the skill directory**, not your project's current directory. If you clone this repo and reference it directly, adjust paths accordingly.
@@ -63,20 +64,20 @@ You can also trigger the skill using natural language:
 
 ## How It Works
 
-Seven Python scripts (run with `uv`, dependencies declared inline via PEP 723):
+Seven Python scripts (run with `uv`, dependencies declared inline via PEP 723), all under `text-to-podcast/scripts/`:
 
-- **`scripts/web2txt.py`** — Extracts an article from a URL straight to text with [trafilatura](https://trafilatura.readthedocs.io/), prepending the discovered title, byline, and date. Exits 1 on paywalled or JS-rendered pages so the agent falls back to the PDF route.
-- **`scripts/web2pdf.py`** — Renders a URL to PDF using a throwaway [Gotenberg](https://gotenberg.dev/) docker container. Supports a `WAIT_DELAY` env var for slow / JS-heavy pages.
-- **`scripts/pdf2txt.py`** — Extracts plain text from a PDF.
-- **`scripts/checkclean.py`** — Verifies the LLM reformat: fails if the cleaned text contains words absent from the raw text (rewriting) or retains too little of it (silent truncation).
-- **`scripts/tts.py`** — Synthesises speech with the [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) TTS model. Streams audio to disk paragraph by paragraph and pauses longer before section headings.
-- **`scripts/tts_multivoice.py`** — Renders dialogue transcripts (`[HOST]` / `[GUEST]`-tagged paragraphs) with a distinct voice per speaker.
-- **`scripts/wav2m4a.py`** — Masters the audio (voice EQ, compression, two-pass loudness normalization to −16 LUFS) and encodes WAV to M4A with `ffmpeg`, embedding title, artist, album, date, description, and genre metadata.
+- **`text-to-podcast/scripts/web2txt.py`** — Extracts an article from a URL straight to text with [trafilatura](https://trafilatura.readthedocs.io/), prepending the discovered title, byline, and date. Exits 1 on paywalled or JS-rendered pages so the agent falls back to the PDF route.
+- **`text-to-podcast/scripts/web2pdf.py`** — Renders a URL to PDF using a throwaway [Gotenberg](https://gotenberg.dev/) docker container. Supports a `WAIT_DELAY` env var for slow / JS-heavy pages.
+- **`text-to-podcast/scripts/pdf2txt.py`** — Extracts plain text from a PDF.
+- **`text-to-podcast/scripts/checkclean.py`** — Verifies the LLM reformat: fails if the cleaned text contains words absent from the raw text (rewriting) or retains too little of it (silent truncation).
+- **`text-to-podcast/scripts/tts.py`** — Synthesises speech with the [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) TTS model. Streams audio to disk paragraph by paragraph and pauses longer before section headings.
+- **`text-to-podcast/scripts/tts_multivoice.py`** — Renders dialogue transcripts (`[HOST]` / `[GUEST]`-tagged paragraphs) with a distinct voice per speaker.
+- **`text-to-podcast/scripts/wav2m4a.py`** — Masters the audio (voice EQ, compression, two-pass loudness normalization to −16 LUFS) and encodes WAV to M4A with `ffmpeg`, embedding title, artist, album, date, description, and genre metadata.
 
-The two LLM-driven steps (reformat and metadata extraction) are handled by the agent itself, using the prompts in `assets/`:
+The two LLM-driven steps (reformat and metadata extraction) are handled by the agent itself, using the prompts in `text-to-podcast/assets/`:
 
-- **`assets/reformat-prompt.md`** — Rules for removing page chrome and rejoining PDF column-wrap line breaks without paraphrasing or reordering body content.
-- **`assets/metadata-prompt.md`** — Rules for extracting `title`, `artist`, `description`, and `date` as a single JSON object.
+- **`text-to-podcast/assets/reformat-prompt.md`** — Rules for removing page chrome and rejoining PDF column-wrap line breaks without paraphrasing or reordering body content.
+- **`text-to-podcast/assets/metadata-prompt.md`** — Rules for extracting `title`, `artist`, `description`, and `date` as a single JSON object.
 
 ## Example prompts
 
@@ -98,7 +99,7 @@ The two LLM-driven steps (reformat and metadata extraction) are handled by the a
 - **Page loaded blank in the PDF fallback** — bump `WAIT_DELAY` (e.g. `WAIT_DELAY=15s uv run --script scripts/web2pdf.py …`).
 - **Robotic prosody** — try `--voice male` or nudge `--speed` down to `0.95`.
 
-The per-step recovery guide lives in [SKILL.md](SKILL.md#troubleshooting).
+The per-step recovery guide lives in [SKILL.md](text-to-podcast/SKILL.md#troubleshooting).
 
 ## Acknowledgements
 

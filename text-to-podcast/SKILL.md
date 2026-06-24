@@ -11,7 +11,7 @@ Turn a web article or PDF into a sideloadable `.m4a` podcast episode with proper
 
 ## Where This Skill's Files Live
 
-All `scripts/` and `assets/` paths below are relative to this skill's own directory — wherever your agent harness installed it (e.g. `~/.claude/skills/text-to-podcast/`) or where you cloned the repo — **not** the current working directory. Prefix every command with that path: `uv run --script <skill_dir>/scripts/web2txt.py "$URL"`.
+All `scripts/` and `assets/` paths below are relative to this skill's own directory — wherever your agent harness installed it (e.g. `~/.agents/skills/text-to-podcast/`) or where you cloned the repo — **not** the current working directory. Prefix every command with that path: `uv run --script <skill_dir>/scripts/web2txt.py "$URL"`.
 
 ## Pipeline
 
