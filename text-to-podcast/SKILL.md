@@ -1,6 +1,6 @@
 ---
 name: text-to-podcast
-description: Turn a web article or PDF into a .m4a podcast episode with proper metadata. Use when the user wants to convert a URL, PDF, or plain text into a spoken podcast audio file. The pipeline is orchestrated by scripts/podcast.py (the deterministic spine — input classification, slug, file naming, fallback wiring, chunking, multivoice tag building, the verify-expand content-preservation gate, TTS-source selection, date/description fixup, assembly, cleanup) with the LLM handling four text slots: reformat, expand, multivoice tag-hole assignment (conditional), and metadata extraction.
+description: 'Turn a web article or PDF into a .m4a podcast episode with proper metadata. Use when the user wants to convert a URL, PDF, or plain text into a spoken podcast audio file. The pipeline is orchestrated by scripts/podcast.py (the deterministic spine — input classification, slug, file naming, fallback wiring, chunking, multivoice tag building, the verify-expand content-preservation gate, TTS-source selection, date/description fixup, assembly, cleanup) with the LLM handling four text slots: reformat, expand, multivoice tag-hole assignment (conditional), and metadata extraction.'
 ---
 
 # text-to-podcast
