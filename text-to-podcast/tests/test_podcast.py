@@ -927,3 +927,109 @@ def test_verify_tags_rejects_residual_label(tmp_path):
 def test_verify_tags_missing_tagged_fails(tmp_path):
     out = podcast.verify_tags("x", tmp_path)
     assert out["ok"] is False
+
+
+# ─── Phase 2: next.llm, persistence, retry, metadata ────────────────────
+
+
+def test_expand_populates_next_llm_claude_default(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("We hit 190GW and 35ms latency.")
+    out = podcast.expand("x", tmp_path)  # default harness = claude
+    block = out["next"]["llm"]
+    assert block["harness"] == "claude"
+    argv = block["argv"]
+    assert argv[0] == "claude"
+    assert "--system-prompt-file" in argv
+    assert "--bare" in argv
+    assert "--output-format" in argv and "json" in argv
+
+
+def test_expand_populates_next_llm_pi(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("We hit 190GW and 35ms latency.")
+    # pi renderer reads the prompt file; expand-prompt.md exists in assets.
+    out = podcast.expand("x", tmp_path, harness="pi")
+    block = out["next"]["llm"]
+    assert block["harness"] == "pi"
+    assert block["argv"][0] == "pi"
+    assert "--system-prompt" in block["argv"]
+    assert any(a.startswith("@") for a in block["argv"])
+
+
+def test_chunked_reformat_llm_block_marks_chunked(tmp_path):
+    paras = [" ".join([f"w{i}"] * 1200) for i in range(5)]
+    raw = tmp_path / "art.raw.txt"
+    raw.write_text("\n\n".join(paras), encoding="utf-8")
+    out = podcast.chunk_command(str(raw), max_words=2500, dir_=tmp_path)
+    block = out["next"]["llm"]
+    assert block["chunked"] is True
+    assert block["argv"] is not None  # representative first-chunk render
+
+
+def test_metadata_subcommand_emits_llm_metadata(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("An article body.")
+    out = podcast.metadata("x", tmp_path)
+    nxt = out["next"]
+    assert nxt["action"] == "llm-metadata"
+    assert nxt["prompt"] == "assets/metadata-prompt.md"
+    assert nxt["output"] == str(p.meta)
+    assert nxt["then"] == "podcast.py assemble x"
+    assert nxt["llm"]["harness"] == "claude"
+
+
+def test_verify_expand_failure_retry_emits_llm_block(tmp_path):
+    p = podcast.paths("x", tmp_path)
+    p.clean.write_text("The quick brown fox jumps over the lazy dog repeatedly.")
+    p.tts.write_text("The quick brown fox jumps over the lazy dog.")
+    out = podcast.verify_expand("x", dir_=tmp_path, harness="claude")
+    assert out["next"]["action"] == "llm-expand"
+    assert out["next"]["retry_count"] == 1
+    assert out["next"]["llm"]["harness"] == "claude"
+    assert out["next"]["llm"]["argv"] is not None
+
+
+def test_main_persists_log_jsonl(tmp_path, monkeypatch):
+    monkeypatch.setattr(podcast.shutil, "which", _which_factory(_ALL_TOOLS))
+    rc = podcast.main(["plan", "https://example.com/post", "--dir", str(tmp_path)])
+    assert rc == 0
+    log = tmp_path / "example-com-post.log.jsonl"
+    assert log.exists()
+    lines = log.read_text().strip().splitlines()
+    assert len(lines) == 1
+    import json as _json
+    entry = _json.loads(lines[0])
+    assert entry["cmd"] == "plan"
+    assert entry["envelope"]["slug"] == "example-com-post"
+    assert "ts" in entry
+
+
+def test_assemble_cleans_log_jsonl_unless_keep(tmp_path, monkeypatch):
+    slug = "ep"
+    _setup_assemble_inputs(slug, tmp_path)
+    (tmp_path / f"{slug}.log.jsonl").write_text("{}\n")
+    runner = FakeRunner()
+    runner.behaviors["wav2m4a.py"] = lambda a: subprocess.CompletedProcess(a, 0)
+    podcast.assemble(slug, dir_=tmp_path, runner=runner)
+    assert not (tmp_path / f"{slug}.log.jsonl").exists()
+    # --keep preserves it
+    (tmp_path / f"{slug}.log.jsonl").write_text("{}\n")
+    podcast.assemble(slug, keep=True, dir_=tmp_path, runner=runner)
+    assert (tmp_path / f"{slug}.log.jsonl").exists()
+
+
+def test_verify_failure_retry_then_human(monkeypatch):
+    runner = FakeRunner()
+    runner.behaviors["checkclean.py"] = lambda a: subprocess.CompletedProcess(
+        a, 1, stderr="FAIL: novel words"
+    )
+    # first failure → llm-reformat with retry_count 1
+    out = podcast.verify("a.raw.txt", "a.clean.txt", slug="a", runner=runner)
+    assert out["next"]["action"] == "llm-reformat"
+    assert out["next"]["retry_count"] == 1
+    # second failure (retry_count=1) → human
+    out2 = podcast.verify(
+        "a.raw.txt", "a.clean.txt", slug="a", runner=runner, retry_count=1
+    )
+    assert out2["next"]["action"] == "human"

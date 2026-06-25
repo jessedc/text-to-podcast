@@ -43,6 +43,7 @@ Stdlib only, so it runs under plain `python` (handy for tests) as well as
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import os
 import re
@@ -53,18 +54,129 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+import llm_adapters
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = SCRIPTS_DIR.parent / "assets"
 
 REFORMAT_PROMPT = ASSETS_DIR / "reformat-prompt.md"
 METADATA_PROMPT = ASSETS_DIR / "metadata-prompt.md"
 EXPAND_PROMPT = ASSETS_DIR / "expand-prompt.md"
+TAGDIALOGUE_PROMPT = ASSETS_DIR / "tag-dialogue-prompt.md"
 EXPAND_ALLOWLIST = ASSETS_DIR / "expand-allowlist.json"
+METADATA_SCHEMA = ASSETS_DIR / "metadata-schema.json"
+
+DEFAULT_HARNESS = "claude"
 
 
 def _asset_rel(p: Path) -> str:
     """Asset path relative to the skill root, e.g. 'assets/reformat-prompt.md'."""
     return str(p.relative_to(SCRIPTS_DIR.parent))
+
+
+# Absolute asset paths for the llm adapters (which need real paths, not the
+# relative skill-root form used in envelopes).
+def _asset_abs(p: Path) -> str:
+    return str(p)
+
+
+_METADATA_SCHEMA_CACHE: str | None | None = None  # None = not loaded yet
+
+
+def load_metadata_schema() -> str | None:
+    """Read assets/metadata-schema.json once (cached). Returns None if absent.
+
+    Used by the claude adapter's --json-schema flag for the llm-metadata slot.
+    """
+    global _METADATA_SCHEMA_CACHE
+    if _METADATA_SCHEMA_CACHE is not None:
+        return _METADATA_SCHEMA_CACHE if _METADATA_SCHEMA_CACHE != "" else None
+    try:
+        _METADATA_SCHEMA_CACHE = METADATA_SCHEMA.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        _METADATA_SCHEMA_CACHE = ""  # sentinel: loaded-but-absent
+        return None
+    return _METADATA_SCHEMA_CACHE
+
+
+# ─── llm block + state persistence ────────────────────────────────────────
+
+def _llm_block(
+    harness: str,
+    llm_command: str | None,
+    slot: str,
+    prompt_abs: str,
+    inputs: list[str],
+    output: str | None = None,
+    outputs: list[str] | None = None,
+    *,
+    schema: str | None = None,
+    dir_: str | os.PathLike | None = None,
+) -> dict:
+    """Build the `next.llm` block: {harness, argv[, chunked, note]}.
+
+    For chunked slots (outputs is a multi-element list) the argv is rendered for
+    the first chunk as a representative; the wrapper re-renders per chunk via
+    llm_adapters.render_argv. Mode 2 ignores this block entirely.
+    """
+    chunked = outputs is not None and len(inputs) > 1
+    single_input = [inputs[0]] if inputs else []
+    single_output = outputs[0] if outputs else output
+    workdir = str(dir_) if dir_ is not None else None
+    if harness == "custom" and not llm_command:
+        return {
+            "harness": harness,
+            "argv": None,
+            "error": "custom adapter requires --llm-command \"<template>\"",
+        }
+    try:
+        argv = llm_adapters.render_argv(
+            harness,
+            slot,
+            prompt_abs,
+            single_input,
+            single_output,
+            schema=schema,
+            llm_command=llm_command,
+            workdir=workdir,
+        )
+    except Exception as e:  # render error should not crash the spine
+        return {"harness": harness, "argv": None, "error": str(e)}
+    block: dict = {"harness": harness, "argv": argv}
+    if chunked:
+        block["chunked"] = True
+        block["note"] = (
+            "one adapter call per chunk; re-render each via "
+            "llm_adapters.render_argv(harness, slot, prompt, [chunk_in], chunk_out)"
+        )
+    return block
+
+
+def _persist(slug: str, dir_: str | os.PathLike, envelope: dict, command: str | None = None) -> None:
+    """Append one envelope to <slug>.log.jsonl (the resumability log).
+
+    Each line is {"ts": iso8601, "cmd": str|None, "envelope": <full envelope>}.
+    Append-only; never truncates. Called from _emit so every envelope the spine
+    prints is also persisted. Best-effort: a write failure is swallowed so the
+    pipeline never crashes on logging.
+    """
+    try:
+        p = paths(slug, dir_).log
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "ts": _dt.datetime.now().isoformat(timespec="seconds"),
+                        "cmd": command,
+                        "envelope": envelope,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    except OSError:
+        pass
 
 
 CHUNK_THRESHOLD = 3_000  # raw words above this ⇒ reformat in chunks
@@ -133,6 +245,10 @@ class Paths:
         return self.dir / f"{self.slug}.voices.json"
 
     @property
+    def log(self) -> Path:
+        return self.dir / f"{self.slug}.log.jsonl"
+
+    @property
     def wav(self) -> Path:
         return self.dir / f"{self.slug}.wav"
 
@@ -167,6 +283,7 @@ class Paths:
             self.clean,
             self.tts,
             self.voices,
+            self.log,
             self.wav,
             self.desc,
             self.meta,
@@ -506,7 +623,13 @@ def _read_voices(slug: str, dir_: str | os.PathLike = ".") -> dict | None:
     return json.loads(p.voices.read_text(encoding="utf-8"))
 
 
-def tag_dialogue(slug: str, dir_: str | os.PathLike = ".") -> dict:
+def tag_dialogue(
+    slug: str,
+    dir_: str | os.PathLike = ".",
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
+) -> dict:
     """Inspect <slug>.tts.txt (or .clean.txt) for dialogue and pre-fill tags.json.
 
     Multi-voice must be declared via `plan --dialogue`, which wrote
@@ -589,9 +712,18 @@ def tag_dialogue(slug: str, dir_: str | os.PathLike = ".") -> dict:
     if holes:
         out["next"] = {
             "action": "llm-tag-dialogue",
-            "prompt": None,
+            "prompt": _asset_rel(TAGDIALOGUE_PROMPT),
             "inputs": [str(p.tags_json)],
             "output": str(p.tags_json),
+            "llm": _llm_block(
+                harness,
+                llm_command,
+                "tag-dialogue",
+                _asset_abs(TAGDIALOGUE_PROMPT),
+                [str(p.tags_json)],
+                str(p.tags_json),
+                dir_=dir_,
+            ),
             "note": (
                 'replace every `speaker: "?"` entry in '
                 f"{p.tags_json.name} with one of {speakers} "
@@ -728,7 +860,12 @@ def verify_tags(slug: str, dir_: str | os.PathLike = ".") -> dict:
         "speakers": sorted(speakers),
         "voice_map": voice_map,
         "produced": [str(p.tagged)],
-        "next": {"action": "cli", "command": cmd},
+        "next": {
+            "action": "cli",
+            "command": cmd,
+            "then": f"podcast.py metadata {slug}",
+            "note": "run tts_multivoice.py (leaf, no envelope); then run next.then to emit llm-metadata",
+        },
     }
 
 
@@ -744,6 +881,8 @@ def pick_tts_source(slug: str, dir_: str | os.PathLike = ".") -> dict:
         "next": {
             "action": "cli",
             "command": f"uv run --script scripts/tts.py {src} {p.wav} [--voice female]",
+            "then": f"podcast.py metadata {slug}",
+            "note": "run tts.py (leaf, no envelope); then run next.then to emit llm-metadata",
         },
     }
 
@@ -820,14 +959,22 @@ def run_uv_script(
 
 
 def fetch(
-    url: str, slug: str, dir_: str | os.PathLike = ".", runner=subprocess.run
+    url: str,
+    slug: str,
+    dir_: str | os.PathLike = ".",
+    runner=subprocess.run,
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
 ) -> dict:
     """URL → raw text. Fast path web2txt; on exit 1 fall back to web2pdf+pdf2txt."""
     p = paths(slug, dir_)
     args = [url, str(p.raw)]
     r = run_uv_script("web2txt.py", *args, runner=runner)
     if r.returncode == 0:
-        return _raw_state(slug, p, source="web")
+        return _raw_state(
+            slug, p, source="web", harness=harness, llm_command=llm_command, dir_=dir_
+        )
     # fallback: URL → PDF → text
     r2 = run_uv_script("web2pdf.py", url, str(p.pdf), runner=runner)
     if r2.returncode != 0:
@@ -845,11 +992,19 @@ def fetch(
             reason=f"pdf2txt exited {r3.returncode}",
             hint="corrupt or image-only PDF; ask for an alternative source",
         )
-    return _raw_state(slug, p, source="pdf-fallback")
+    return _raw_state(
+        slug, p, source="pdf-fallback", harness=harness, llm_command=llm_command, dir_=dir_
+    )
 
 
 def ingest(
-    path: str, slug: str, dir_: str | os.PathLike = ".", runner=subprocess.run
+    path: str,
+    slug: str,
+    dir_: str | os.PathLike = ".",
+    runner=subprocess.run,
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
 ) -> dict:
     """Local PDF or text file → <slug>.raw.txt."""
     kind = classify_input(path)
@@ -858,13 +1013,25 @@ def ingest(
         r = run_uv_script("pdf2txt.py", path, str(p.raw), runner=runner)
         if r.returncode != 0:
             return _fail(slug, stage="raw", reason=f"pdf2txt exited {r.returncode}")
-        return _raw_state(slug, p, source="pdf-input")
+        return _raw_state(
+            slug, p, source="pdf-input", harness=harness, llm_command=llm_command, dir_=dir_
+        )
     # plain text: copy
     shutil.copyfile(path, p.raw)
-    return _raw_state(slug, p, source="text-input")
+    return _raw_state(
+        slug, p, source="text-input", harness=harness, llm_command=llm_command, dir_=dir_
+    )
 
 
-def _raw_state(slug: str, p: Paths, *, source: str) -> dict:
+def _raw_state(
+    slug: str,
+    p: Paths,
+    *,
+    source: str,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
+    dir_: str | os.PathLike = ".",
+) -> dict:
     text = p.raw.read_text(encoding="utf-8") if p.raw.exists() else ""
     wc = count_words(text)
     chunked = needs_chunking(wc)
@@ -886,6 +1053,16 @@ def _raw_state(slug: str, p: Paths, *, source: str) -> dict:
             f"# apply {nxt['prompt']} to {p.raw.name} → {p.clean.name}; "
             f"then run: {nxt['then']}"
         )
+        # single-shot: pre-render the adapter argv for Mode 1.
+        nxt["llm"] = _llm_block(
+            harness,
+            llm_command,
+            "reformat",
+            _asset_abs(REFORMAT_PROMPT),
+            [str(p.raw)],
+            str(p.clean),
+            dir_=dir_,
+        )
     return {
         "slug": slug,
         "stage": "raw",
@@ -898,7 +1075,15 @@ def _raw_state(slug: str, p: Paths, *, source: str) -> dict:
 
 
 def verify(
-    raw: str, clean: str, slug: str | None = None, runner=subprocess.run
+    raw: str,
+    clean: str,
+    slug: str | None = None,
+    runner=subprocess.run,
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
+    retry_count: int = 0,
+    dir_: str | os.PathLike = ".",
 ) -> dict:
     r = run_uv_script("checkclean.py", raw, clean, runner=runner)
     ok = r.returncode == 0
@@ -921,15 +1106,49 @@ def verify(
             ),
         }
     else:
-        state["next"] = {
-            "action": "llm-reformat",
-            "note": "redo the reformat for the offending region (see stderr), then re-verify",
-        }
+        # retry routing: re-emit llm-reformat once, then give up to human.
+        if retry_count >= MAX_RETRY_BEFORE_HUMAN:
+            state["next"] = {
+                "action": "human",
+                "hint": (
+                    "reformat keeps failing checkclean (see stderr); inspect the "
+                    "diff and reformat the offending region manually"
+                ),
+            }
+        else:
+            state["retry_count"] = retry_count + 1
+            state["next"] = {
+                "action": "llm-reformat",
+                "prompt": _asset_rel(REFORMAT_PROMPT),
+                "inputs": [raw],
+                "output": clean,
+                "retry_count": retry_count + 1,
+                "reason": (r.stderr or "").strip() or "checkclean failed",
+                "llm": _llm_block(
+                    harness,
+                    llm_command,
+                    "reformat",
+                    _asset_abs(REFORMAT_PROMPT),
+                    [raw],
+                    clean,
+                    dir_=dir_,
+                ),
+                "then": (
+                    f"podcast.py verify {Path(raw).name} {Path(clean).name} "
+                    f"--slug {slug} --retry-count {retry_count + 1}"
+                ),
+                "note": "redo the reformat for the offending region (see stderr), then re-verify",
+            }
     return state
 
 
 def chunk_command(
-    raw_path: str, max_words: int = DEFAULT_CHUNK_WORDS, dir_: str | os.PathLike = "."
+    raw_path: str,
+    max_words: int = DEFAULT_CHUNK_WORDS,
+    dir_: str | os.PathLike = ".",
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
 ) -> dict:
     """Write raw text into numbered chunk files; emit chunk list for the reformat step."""
     raw = Path(raw_path)
@@ -954,6 +1173,15 @@ def chunk_command(
             "prompt": _asset_rel(REFORMAT_PROMPT),
             "inputs": produced,
             "outputs": clean_targets,
+            "llm": _llm_block(
+                harness,
+                llm_command,
+                "reformat",
+                _asset_abs(REFORMAT_PROMPT),
+                produced,
+                outputs=clean_targets,
+                dir_=dir_,
+            ),
             "then": f"podcast.py merge-chunks {slug}",
         },
     }
@@ -981,7 +1209,13 @@ def merge_chunks(slug: str, dir_: str | os.PathLike = ".") -> dict:
 # ─── expand / merge-expand / verify-expand ──────────────────────────────
 
 
-def expand(slug: str, dir_: str | os.PathLike = ".") -> dict:
+def expand(
+    slug: str,
+    dir_: str | os.PathLike = ".",
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
+) -> dict:
     """Emit the llm-expand plan for <slug>.clean.txt → <slug>.tts.txt.
 
     Reuses the reformat path's chunking decision: if <slug>.clean.NNN.txt chunks
@@ -1020,6 +1254,15 @@ def expand(slug: str, dir_: str | os.PathLike = ".") -> dict:
                 "prompt": _asset_rel(EXPAND_PROMPT),
                 "inputs": inputs,
                 "outputs": outputs,
+                "llm": _llm_block(
+                    harness,
+                    llm_command,
+                    "expand",
+                    _asset_abs(EXPAND_PROMPT),
+                    inputs,
+                    outputs=outputs,
+                    dir_=dir_,
+                ),
                 "then": f"podcast.py merge-expand {slug}",
                 "note": "one llm-expand call per chunk; merge-expand concatenates",
             },
@@ -1035,6 +1278,15 @@ def expand(slug: str, dir_: str | os.PathLike = ".") -> dict:
             "prompt": _asset_rel(EXPAND_PROMPT),
             "inputs": [str(p.clean)],
             "output": str(p.tts),
+            "llm": _llm_block(
+                harness,
+                llm_command,
+                "expand",
+                _asset_abs(EXPAND_PROMPT),
+                [str(p.clean)],
+                str(p.tts),
+                dir_=dir_,
+            ),
             "then": f"podcast.py verify-expand {slug}",
         },
     }
@@ -1062,7 +1314,12 @@ def merge_expand(slug: str, dir_: str | os.PathLike = ".") -> dict:
 
 
 def verify_expand(
-    slug: str, retry_count: int = 0, dir_: str | os.PathLike = "."
+    slug: str,
+    retry_count: int = 0,
+    dir_: str | os.PathLike = ".",
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
 ) -> dict:
     """Deterministic verifier for the llm-expand slot (§6 predicate).
 
@@ -1087,7 +1344,8 @@ def verify_expand(
             ok, reason = verify_expand_check(clean, tts, allowlist)
             if not ok:
                 return _expand_retry_or_human(
-                    slug, reason, retry_count, [str(cpath)], str(tpath)
+                    slug, reason, retry_count, [str(cpath)], str(tpath),
+                    harness=harness, llm_command=llm_command, dir_=dir_,
                 )
         produced = [str(p.tts)] if p.tts.exists() else []
         return {
@@ -1115,7 +1373,8 @@ def verify_expand(
     ok, reason = verify_expand_check(clean, tts, allowlist)
     if not ok:
         return _expand_retry_or_human(
-            slug, reason, retry_count, [str(src)], str(p.tts)
+            slug, reason, retry_count, [str(src)], str(p.tts),
+            harness=harness, llm_command=llm_command, dir_=dir_,
         )
     return {
         "slug": slug,
@@ -1134,7 +1393,15 @@ def _after_expand_next(slug: str, p: Paths) -> dict:
 
 
 def _expand_retry_or_human(
-    slug: str, reason: str, retry_count: int, inputs: list[str], output: str
+    slug: str,
+    reason: str,
+    retry_count: int,
+    inputs: list[str],
+    output: str,
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
+    dir_: str | os.PathLike = ".",
 ) -> dict:
     """Re-emit llm-expand for a narrowed scope, or give up to `human`."""
     if retry_count >= MAX_RETRY_BEFORE_HUMAN:
@@ -1160,11 +1427,72 @@ def _expand_retry_or_human(
             "inputs": inputs,
             "output": output,
             "retry_count": retry_count + 1,
+            "llm": _llm_block(
+                harness,
+                llm_command,
+                "expand",
+                _asset_abs(EXPAND_PROMPT),
+                inputs,
+                output,
+                dir_=dir_,
+            ),
             "then": (
                 f"podcast.py verify-expand {slug} --retry-count {retry_count + 1}"
             ),
             "reason": reason,
         },
+    }
+
+
+# ─── metadata (emits llm-metadata) ─────────────────────────────────────
+
+
+def metadata(
+    slug: str,
+    dir_: str | os.PathLike = ".",
+    *,
+    harness: str = DEFAULT_HARNESS,
+    llm_command: str | None = None,
+) -> dict:
+    """Emit the llm-metadata plan: apply assets/metadata-prompt.md to
+    <slug>.clean.txt → <slug>.meta.json, then assemble.
+
+    This is the spine step that hands off to the metadata LLM slot; it runs after
+    TTS (the wrapper execs the tts leaf command, then runs `next.then` = this).
+    """
+    p = paths(slug, dir_)
+    if not p.clean.exists():
+        return _fail(
+            slug,
+            stage="metadata",
+            reason=f"{p.clean.name} not found",
+            hint="run the pipeline through reformat + verify first",
+        )
+    schema = load_metadata_schema()
+    nxt = {
+        "action": "llm-metadata",
+        "prompt": _asset_rel(METADATA_PROMPT),
+        "inputs": [str(p.clean)],
+        "output": str(p.meta),
+        "then": f"podcast.py assemble {slug}",
+    }
+    if schema is not None:
+        nxt["schema"] = _asset_rel(METADATA_SCHEMA)
+    nxt["llm"] = _llm_block(
+        harness,
+        llm_command,
+        "metadata",
+        _asset_abs(METADATA_PROMPT),
+        [str(p.clean)],
+        str(p.meta),
+        schema=schema,
+        dir_=dir_,
+    )
+    return {
+        "slug": slug,
+        "stage": "metadata",
+        "produced": [],
+        "next": nxt,
     }
 
 
@@ -1419,7 +1747,9 @@ def _fail(
 # ─── CLI ─────────────────────────────────────────────────────────────────
 
 
-def _emit(state: dict) -> int:
+def _emit(state: dict, *, dir_: str | os.PathLike = ".", cmd: str | None = None) -> int:
+    if state.get("slug"):
+        _persist(state["slug"], dir_, state, command=cmd)
     print(json.dumps(state, indent=2, ensure_ascii=False))
     return 0 if state.get("ok", True) else 1
 
@@ -1524,6 +1854,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--dir",
         default=".",
         help="Working directory for intermediate files (default: cwd).",
+    )
+    dir_parent.add_argument(
+        "--llm",
+        default=DEFAULT_HARNESS,
+        choices=sorted(llm_adapters.VALID_HARNESSES),
+        help=f"LLM harness for Mode 1 llm-* slots (default: {DEFAULT_HARNESS}). "
+        "Mode 2 ignores the rendered argv.",
+    )
+    dir_parent.add_argument(
+        "--llm-command",
+        default=None,
+        help='Custom adapter template with {prompt} {inputs} {output} (--llm custom).',
     )
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
@@ -1643,6 +1985,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("raw", help="Path to the raw text (input to the reformat).")
     s.add_argument("clean", help="Path to the cleaned text (output of the reformat).")
     s.add_argument("--slug", help="Slug, for traceability in the emitted state.")
+    s.add_argument(
+        "--retry-count",
+        type=int,
+        default=0,
+        help="Retry count threaded by the driver (default 0).",
+    )
 
     s = add(
         "expand",
@@ -1739,6 +2087,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("slug", help="The slug to pick a TTS source for.")
 
     s = add(
+        "metadata",
+        help="Emit the llm-metadata plan (clean.txt → meta.json).",
+        description=(
+            "Emit the llm-metadata envelope: apply assets/metadata-prompt.md to "
+            "<slug>.clean.txt and write <slug>.meta.json, then assemble. This is the "
+            "spine handoff to the metadata LLM slot; the wrapper runs it after TTS "
+            "(the tts leaf command's next.then points here)."
+        ),
+    )
+    s.add_argument("slug", help="The slug whose metadata is being extracted.")
+
+    s = add(
         "finalize-metadata",
         help="Fix metadata JSON + build wav2m4a argv.",
         description=(
@@ -1780,53 +2140,69 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
     d = args.dir
+    h = args.llm
+    lc = args.llm_command
+    E = lambda state: _emit(state, dir_=d, cmd=args.cmd)
 
     if args.cmd == "plan":
         try:
             vmap = parse_voice_map(args.voice_map)
         except ValueError as e:
             ap.error(str(e))
-        return _emit(
-            plan(args.input, d, dialogue=args.dialogue, voice_map=vmap)
-        )
+        return E(plan(args.input, d, dialogue=args.dialogue, voice_map=vmap))
     if args.cmd == "slug":
-        return _emit({"slug": slugify_source(args.input), "next": {"action": "done"}})
+        return E({"slug": slugify_source(args.input), "next": {"action": "done"}})
     if args.cmd == "check-prereqs":
         kind = classify_input(args.input) if args.input else None
-        return _emit(check_prerequisites(kind))
+        return E(check_prerequisites(kind))
     if args.cmd == "fetch":
         slug = args.slug or slugify_source(args.url)
-        return _emit(fetch(args.url, slug, d))
+        return E(fetch(args.url, slug, d, harness=h, llm_command=lc))
     if args.cmd == "ingest":
         slug = args.slug or slugify_source(args.path)
-        return _emit(ingest(args.path, slug, d))
+        return E(ingest(args.path, slug, d, harness=h, llm_command=lc))
     if args.cmd == "chunk":
-        return _emit(chunk_command(args.raw, args.words, d))
+        return E(chunk_command(args.raw, args.words, d, harness=h, llm_command=lc))
     if args.cmd == "merge-chunks":
-        return _emit(merge_chunks(args.slug, d))
+        return E(merge_chunks(args.slug, d))
     if args.cmd == "verify":
-        return _emit(verify(args.raw, args.clean, getattr(args, "slug", None)))
+        return E(
+            verify(
+                args.raw,
+                args.clean,
+                getattr(args, "slug", None),
+                harness=h,
+                llm_command=lc,
+                retry_count=args.retry_count,
+                dir_=d,
+            )
+        )
     if args.cmd == "expand":
-        return _emit(expand(args.slug, d))
+        return E(expand(args.slug, d, harness=h, llm_command=lc))
     if args.cmd == "merge-expand":
-        return _emit(merge_expand(args.slug, d))
+        return E(merge_expand(args.slug, d))
     if args.cmd == "verify-expand":
-        return _emit(verify_expand(args.slug, retry_count=args.retry_count, dir_=d))
+        return E(
+            verify_expand(
+                args.slug, retry_count=args.retry_count, dir_=d,
+                harness=h, llm_command=lc,
+            )
+        )
     if args.cmd == "tag-dialogue":
-        return _emit(tag_dialogue(args.slug, d))
+        return E(tag_dialogue(args.slug, d, harness=h, llm_command=lc))
     if args.cmd == "merge-tags":
-        return _emit(merge_tags(args.slug, d))
+        return E(merge_tags(args.slug, d))
     if args.cmd == "verify-tags":
-        return _emit(verify_tags(args.slug, d))
+        return E(verify_tags(args.slug, d))
     if args.cmd == "pick-tts-source":
-        return _emit(pick_tts_source(args.slug, d))
+        return E(pick_tts_source(args.slug, d))
+    if args.cmd == "metadata":
+        return E(metadata(args.slug, d, harness=h, llm_command=lc))
     if args.cmd == "finalize-metadata":
         mp = args.meta or str(paths(args.slug, d).meta)
-        return _emit(
-            finalize_metadata(Path(mp).read_text(encoding="utf-8"), args.slug, d)
-        )
+        return E(finalize_metadata(Path(mp).read_text(encoding="utf-8"), args.slug, d))
     if args.cmd == "assemble":
-        return _emit(assemble(args.slug, args.meta, args.keep, d))
+        return E(assemble(args.slug, args.meta, args.keep, d))
     ap.print_help(sys.stderr)
     return 2
 
