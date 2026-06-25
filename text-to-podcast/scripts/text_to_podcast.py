@@ -86,23 +86,36 @@ def _is_leaf_tts_cmd(command: str) -> bool:
 
 def _cmd_tokens(command: str) -> list[str]:
     """Tokenize a `next.command` string, expanding the `scripts/...` relative form
-    and the `podcast.py` shorthand to real runnable argv."""
-    tokens = shlex.split(command)
+    and the `podcast.py` shorthand to real runnable argv. Drops bracketed
+    placeholder tokens like `[--voice female]` (a human hint, not real args)."""
+    tokens = [t for t in shlex.split(command) if not (t.startswith("[") or t.endswith("]"))]
     if not tokens:
         return tokens
     # `podcast.py <sub> ...` → uv run --script <abs podcast.py> <sub> ...
     if tokens[0] == "podcast.py":
         return ["uv", "run", "--script", str(SCRIPTS_DIR / "podcast.py"), *tokens[1:]]
-    # `uv run --script scripts/tts.py ...` → resolve scripts/ against the skill root
+    # `uv run --script scripts/tts.py ...` → resolve scripts/ against the SKILL ROOT
+    # (the command's "scripts/" is relative to the skill dir, not this scripts/ dir).
     if tokens[:3] == ["uv", "run", "--script"]:
         script_path = tokens[3]
         if script_path.startswith("scripts/"):
-            tokens[3] = str(SCRIPTS_DIR / script_path)
+            tokens[3] = str(SCRIPTS_DIR.parent / script_path)
         return tokens
     return tokens
 
 
 # ─── adapter execution ──────────────────────────────────────────────────
+
+
+def _resolve_under(path: str | None, workdir: str) -> str | None:
+    """Resolve a relative path against the workdir (leaf scripts inherit the
+    caller CWD, not --dir; envelopes may carry relative names)."""
+    if path is None:
+        return None
+    p = Path(path)
+    if not p.is_absolute():
+        p = Path(workdir) / p
+    return str(p)
 
 
 def _inject_model(argv: list[str], harness: str, model: str) -> list[str]:
@@ -133,8 +146,8 @@ def run_adapter(envelope: dict, workdir: str, *, dry_run: bool = False, model: s
     harness = llm.get("harness", "claude")
     if argv is not None and model:
         argv = _inject_model(argv, harness, model)
-    inputs = nxt.get("inputs", [])
-    output = nxt.get("output")
+    inputs = [_resolve_under(i, workdir) for i in nxt.get("inputs", [])]
+    output = _resolve_under(nxt.get("output"), workdir) if nxt.get("output") else None
     slot = _slot_from_action(nxt.get("action", ""))
 
     if argv is None:
@@ -148,8 +161,14 @@ def run_adapter(envelope: dict, workdir: str, *, dry_run: bool = False, model: s
     # opencode materializes its bundled config into the workdir before exec.
     if harness == "opencode":
         materialize_opencode_bundle(workdir)
-
-    stdin_text = "\n---\n".join(Path(i).read_text(encoding="utf-8") for i in inputs)
+        # opencode misinterprets a free-text message positional (our per-slot
+        # instruction ends in '.') as a file path ("File not found"). Pass the
+        # instruction via stdin instead; inputs are already attached via -f.
+        instr = llm_adapters.SLOT_INSTRUCTIONS.get(slot, "")
+        argv = [a for a in argv if a != instr]
+        stdin_text = instr
+    else:
+        stdin_text = "\n---\n".join(Path(i).read_text(encoding="utf-8") for i in inputs)
 
     if dry_run:
         return {"ok": True, "stdout": "", "stderr": "", "subtype": "dry-run",
@@ -244,9 +263,12 @@ def _interpret_pi(slot: str, r: subprocess.CompletedProcess) -> tuple[bool, str,
 
 
 def _interpret_opencode(r: subprocess.CompletedProcess) -> tuple[bool, str, str]:
-    # Best-effort: opencode --format json emits an event stream; take the last
-    # assistant text message. Shape is harness-version dependent — keep robust.
+    # opencode --format json emits NDJSON events. The assistant text lives in
+    # {"type":"text","part":{"type":"text","text":"<output>"}} events (one per
+    # step; the last is the final answer). Also tolerate older message/content
+    # shapes. Keep robust across versions.
     last_text = ""
+    saw_step = False
     for line in r.stdout.splitlines():
         line = line.strip()
         if not line or not line.startswith("{"):
@@ -255,8 +277,17 @@ def _interpret_opencode(r: subprocess.CompletedProcess) -> tuple[bool, str, str]
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        # Common shapes: {"type":"message","role":"assistant","content":[{"type":"text","text":...}]}
-        # or a session event with a final assistant message. Grab text anywhere.
+        etype = ev.get("type")
+        if etype == "text":
+            part = ev.get("part") or {}
+            txt = part.get("text") if isinstance(part, dict) else None
+            if isinstance(txt, str) and txt:
+                last_text = txt
+            continue
+        if etype in ("step_start", "step_finish"):
+            saw_step = True
+            continue
+        # fallback: message/content shape
         msg = ev.get("message") or ev
         if isinstance(msg, dict) and msg.get("role") == "assistant":
             content = msg.get("content", [])
@@ -264,11 +295,8 @@ def _interpret_opencode(r: subprocess.CompletedProcess) -> tuple[bool, str, str]
                 txt = "".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
                 if txt:
                     last_text = txt
-        text = ev.get("text")
-        if isinstance(text, str) and text and ev.get("role") == "assistant":
-            last_text = text
     ok = bool(last_text) and r.returncode == 0
-    return (ok, last_text, "opencode")
+    return (ok, last_text, "opencode-text" if last_text else "opencode-empty")
 
 
 # ─── opencode bundle materialization (Phase 5) ───────────────────────────
@@ -329,6 +357,19 @@ def _rewrite_file_ref(prompt_value: str, prompts_dir: Path, prompt_assets: dict)
 
 
 # ─── voice / speed rewriting of the tts argv ─────────────────────────────
+
+
+def cleanup_opencode_bundle(workdir: str) -> None:
+    """Remove the materialized opencode.json + .opencode/ from the workdir (done)."""
+    import shutil as _sh
+    oc = Path(workdir) / "opencode.json"
+    if oc.exists():
+        try: oc.unlink()
+        except OSError: pass
+    dot = Path(workdir) / ".opencode"
+    if dot.exists():
+        try: _sh.rmtree(dot)
+        except OSError: pass
 
 
 def rewrite_tts_argv(command: str, voice: str | None, speed: float | None) -> str:
@@ -422,6 +463,8 @@ def drive(
         nxt = env.get("next", {}) or {}
         action = nxt.get("action")
         if action == "done":
+            if harness == "opencode" and not keep:
+                cleanup_opencode_bundle(workdir)
             _print_envelope(env, out, dry_run=False, prefix="[done] ")
             return 0
         if action == "human":

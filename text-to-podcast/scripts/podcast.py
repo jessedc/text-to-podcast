@@ -910,7 +910,7 @@ def finalize_metadata(meta_json: str, slug: str, dir_: str | os.PathLike = ".") 
         "uv",
         "run",
         "--script",
-        "scripts/wav2m4a.py",
+        str(SCRIPTS_DIR / "wav2m4a.py"),
         str(p.wav),
         str(p.m4a),
         "--title",
@@ -1085,10 +1085,19 @@ def verify(
     retry_count: int = 0,
     dir_: str | os.PathLike = ".",
 ) -> dict:
-    r = run_uv_script("checkclean.py", raw, clean, runner=runner)
+    # Resolve relative raw/clean against --dir so leaf scripts (which inherit the
+    # caller's CWD, not --dir) find the files; emit absolute paths so any retry
+    # envelope's inputs/output are usable by the driver.
+    raw_p = Path(raw)
+    if not raw_p.is_absolute():
+        raw_p = Path(dir_) / raw_p
+    clean_p = Path(clean)
+    if not clean_p.is_absolute():
+        clean_p = Path(dir_) / clean_p
+    r = run_uv_script("checkclean.py", str(raw_p), str(clean_p), runner=runner)
     ok = r.returncode == 0
     if slug is None:
-        slug = Path(clean).stem.removesuffix(".clean")
+        slug = clean_p.stem.removesuffix(".clean")
     state: dict = {
         "slug": slug,
         "stage": "verified" if ok else "verify-failed",
@@ -1120,8 +1129,8 @@ def verify(
             state["next"] = {
                 "action": "llm-reformat",
                 "prompt": _asset_rel(REFORMAT_PROMPT),
-                "inputs": [raw],
-                "output": clean,
+                "inputs": [str(raw_p)],
+                "output": str(clean_p),
                 "retry_count": retry_count + 1,
                 "reason": (r.stderr or "").strip() or "checkclean failed",
                 "llm": _llm_block(
@@ -1129,12 +1138,12 @@ def verify(
                     llm_command,
                     "reformat",
                     _asset_abs(REFORMAT_PROMPT),
-                    [raw],
-                    clean,
+                    [str(raw_p)],
+                    str(clean_p),
                     dir_=dir_,
                 ),
                 "then": (
-                    f"podcast.py verify {Path(raw).name} {Path(clean).name} "
+                    f"podcast.py verify {raw_p.name} {clean_p.name} "
                     f"--slug {slug} --retry-count {retry_count + 1}"
                 ),
                 "note": "redo the reformat for the offending region (see stderr), then re-verify",

@@ -76,7 +76,7 @@ def render_argv(
     if harness == "claude":
         return _claude(slot, prompt_path, schema)
     if harness == "pi":
-        return _pi(slot, prompt_path, inputs, schema is not None)
+        return _pi(slot, prompt_path, inputs, slot == "metadata")
     if harness == "opencode":
         return _opencode(slot, prompt_path, inputs, workdir)
     return _custom(llm_command, slot, prompt_path, inputs, output_path)
