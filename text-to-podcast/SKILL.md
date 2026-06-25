@@ -5,28 +5,21 @@ description: 'Turn a web article or PDF into a .m4a podcast episode with proper 
 
 # text-to-podcast
 
-Turn a web article or PDF into a sideloadable `.m4a` podcast episode with proper metadata.
+Turn a web article or PDF into a `.m4a` podcast episode with proper metadata.
 
-## Two operating modes
+`scripts/podcast.py` is the deterministic spine of the pipeline. It owns input classification, slug derivation, file naming, the web2txt→web2pdf+pdf2txt fallback, chunking, the `verify-expand` content-preservation gate, multivoice tag building, TTS-source selection, date/description fixup, assembly, and cleanup. It never makes a judgment call about text — *which* expansions to apply is an LLM slot (`llm-expand`), gated by the deterministic verifier.
 
-The spine (`scripts/podcast.py`) and its JSON state-envelope contract are identical in both modes. Only the **driver** that fills the `llm-*` slots differs.
-
-- **Mode 1 — CLI-driven (`scripts/text_to_podcast.py`):** a single entrypoint runs the deterministic stages and, on `next.action = llm-*`, shells out to a harness CLI (`claude`/`pi`/`opencode`/`custom`), captures stdout, and writes `next.output`. The harness is configured read-only; the wrapper writes the output file (the single safety invariant). Select the harness with `--llm {claude,pi,opencode,custom}` (default `claude`).
-- **Mode 2 — Agent-skill-driven (you, the harness):** `podcast.py` is invoked per this `SKILL.md`. On `next.action = llm-*`, **you fill the slot yourself** — read `next.prompt`, apply it to `next.inputs`, write `next.output`, then run `next.then`. **You never shell out to `claude`/`pi`/`opencode`** — you are the LLM. The envelope also carries a pre-rendered `next.llm.argv` (for Mode 1); **ignore `next.llm` in Mode 2.**
-
-**Unifying rule:** the spine never calls an LLM. It only emits `llm-*` actions. Whether a subprocess harness (Mode 1) or you (Mode 2) fills them is the only difference. The spine writes every envelope to `<slug>.log.jsonl` (append-only), so both modes get resumability for free.
+On `next.action = llm-*`, **you fill the slot yourself** — read `next.prompt`, apply it to `next.inputs`, write `next.output`, then run `next.then`. The spine never calls an LLM; it only emits `llm-*` actions. The envelope also carries a pre-rendered `next.llm.argv` — **ignore `next.llm`**, it is irrelevant to this skill.
 
 ## Where This Skill's Files Live
 
-All `scripts/` and `assets/` paths below are relative to this skill's own directory — wherever your agent harness installed it (e.g. `~/.agents/skills/text-to-podcast/`) or where you cloned the repo — **not** the current working directory. Prefix commands with that path: `uv run --script <skill_dir>/scripts/podcast.py …`.
+All `scripts/` and `assets/` paths below are relative to this skill's own directory — wherever your agent harness installs it (e.g. `~/.agents/skills/text-to-podcast/`) or where you clone the repo — **not** the current working directory. Prefix commands with that path: `uv run --script <skill_dir>/scripts/podcast.py …`.
 
 ## Prerequisites
 
 `podcast.py` probes for its external dependencies at the earliest moment — `plan` runs the gate before emitting anything actionable, and `podcast.py check-prereqs [input]` checks independently. `uv`, `ffmpeg`, and `espeak-ng` are required for every path; `docker` is only checked for URL inputs (the web2pdf fallback). If a required tool is missing, `plan` returns `ok: false` with `next.action: human` and a `brew install …` hint instead of proceeding.
 
-## How the pipeline is split
-
-Deterministic orchestration lives in **`scripts/podcast.py`**; the LLM only fills four text slots. `podcast.py` owns input classification, slug derivation, file naming, the web2txt→web2pdf+pdf2txt fallback, chunking, the `verify-expand` content-preservation gate, multivoice tag building, TTS-source selection, date/description fixup, assembly, and cleanup. It never makes a judgment call about text — *which* expansions to apply is an LLM slot (`llm-expand`), gated by the deterministic verifier.
+## The state-envelope contract
 
 Every `podcast.py` subcommand prints one JSON **state envelope** to stdout whose `next` field tells you exactly what to run next:
 
@@ -39,45 +32,30 @@ Every `podcast.py` subcommand prints one JSON **state envelope** to stdout whose
           "llm": {"harness": "claude", "argv": ["claude", "-p", "..."]}}}
 ```
 
-**`next.action` is the contract (Mode 2):**
+**`next.action` is the contract:**
 - `cli` → run `next.command` yourself.
 - `llm-reformat` → apply `next.prompt` to `next.inputs`, write `next.output`, then run `next.then`.
 - `llm-expand` → apply `next.prompt` (`assets/expand-prompt.md`) to `next.inputs`, write `next.output` (the speech-friendly text), then run `next.then`. `verify-expand` checks it against `assets/expand-allowlist.json`.
 - `llm-tag-dialogue` → fill every `speaker: "?"` slot in `next.inputs` (`<slug>.tags.json`) from the declared speakers (a constrained choice, not a free-form rewrite); write back to `next.output`, then run `next.then`. Only fires when `--dialogue` is set AND at least one paragraph has no leading `Speaker:` label.
 - `llm-metadata` → apply `next.prompt` to `next.inputs` → `<slug>.meta.json` (validated against `assets/metadata-schema.json`), then run `assemble` once the WAV exists.
-- `human` → ask the user (failure fallback only — e.g. a verifier gave up after a retry).
+- `human` → ask the user (failure fallback only — e.g. a verifier gives up after a retry).
 - `done` → the `.m4a` exists.
 
-The `next.llm` field is **Mode 1 only** (a pre-rendered, ready-to-exec argv). In Mode 2, **ignore it** — you fill the slot yourself.
+The `next.llm` field is a pre-rendered argv for an unrelated CLI harness; **ignore it** — you fill the slot yourself.
 
-## Revised stage list
+## Stage list
 
 ```
 plan → fetch|ingest → llm-reformat → verify → llm-expand → verify-expand
       → [if --dialogue] tag-dialogue → [llm-tag-dialogue if holes] → merge-tags → verify-tags
       → tts (single) | tts_multivoice (dialogue)
-      → llm-metadata (parallel-eligible with tts; Mode 1 runs it sequentially after tts)
+      → llm-metadata
       → assemble → done
 ```
 
-- `apply-expansions`/`verify-expansions` (deterministic closed-set regex) are **gone**. Speech-friendly expansion is now `llm-expand`, gated by the deterministic `verify-expand`.
-- `detect-dialogue` is **gone**. Multi-voice is declared upfront via `plan --dialogue [--voice-map "HOST=female,GUEST=male"]`. When `--dialogue` is set, the spine routes through `tag-dialogue` → `tts_multivoice.py`; otherwise straight to `pick-tts-source` → `tts.py`. There is no auto-detection and no human voice-map confirmation gate; if `--voice-map` is omitted the spine defaults (first→female, second→male) and prints a non-blocking notice.
+Multi-voice is declared upfront via `plan --dialogue [--voice-map "HOST=female,GUEST=male"]`. When `--dialogue` is set, the spine routes through `tag-dialogue` → `tts_multivoice.py`; otherwise straight to `pick-tts-source` → `tts.py`. There is no auto-detection and no human voice-map confirmation gate; if `--voice-map` is omitted the spine defaults (first→female, second→male) and prints a non-blocking notice.
 
 ## Running a conversion
-
-### Mode 1 (CLI)
-
-```sh
-uv run --script scripts/text_to_podcast.py <url-or-pdf-or-text> \
-  [--llm claude|pi|opencode|custom] [--llm-command "..."] \
-  [--dialogue] [--voice-map "HOST=female,GUEST=male"] \
-  [--voice female|male|<kokoro-id>] [--speed 1.0] \
-  [--keep] [--workdir <dir>] [--dry-run] [--resume <slug>]
-```
-
-`--dry-run` prints each envelope + the rendered `next.llm.argv` without exec'ing LLM calls or TTS (deterministic cli stages still run) — useful for previewing cost. `--resume <slug>` re-enters the loop from the last envelope in `<slug>.log.jsonl`.
-
-### Mode 2 (agent skill)
 
 Start with `plan`, which also fail-fast checks prerequisites, then follow `next`:
 
@@ -102,7 +80,7 @@ These are the only places judgment is applied. Everything else is `podcast.py`.
 
 ### 1. Reformat — clean the raw text (`llm-reformat`)
 
-Read `assets/reformat-prompt.md` and apply it to the raw text named in `next.inputs`. Write the result to `next.output` (typically `<slug>.clean.txt`, or `<slug>.clean.NNN.txt` per chunk when `fetch`/`ingest` reported `needs_chunking: true`).
+Read `assets/reformat-prompt.md` and apply it to the raw text named in `next.inputs`. Write the result to `next.output` (typically `<slug>.clean.txt`, or `<slug>.clean.NNN.txt` per chunk when `fetch`/`ingest` reports `needs_chunking: true`).
 
 The prompt's hard rules:
 - Body content must be preserved character-for-character. No paraphrasing, summarizing, or reordering.
@@ -129,7 +107,7 @@ Then verify mechanically:
 ```sh
 uv run --script scripts/podcast.py expand <slug>          # → emits the llm-expand plan
 # (you fill the slot → <slug>.tts.txt)
-uv run --script scripts/podcast.py verify-expand <slug>    # → deterministic §6 predicate
+uv run --script scripts/podcast.py verify-expand <slug>    # → deterministic predicate
 ```
 
 `verify-expand` checks (first failure wins): paragraph/sentence counts did not collapse (no silent summarization); every content token of `clean` is present in `tts` verbatim **or** explained by the allowlist (a `from→to` pair where a `to` form appears in `tts`); and no `Speaker:` labels were introduced. On failure it re-emits `llm-expand` for the failing chunk with a `reason` and `retry_count`; after one retry it emits `human`. The allowlist starts strict; loosen `assets/expand-allowlist.json` only if you observe false-failures.
@@ -191,7 +169,7 @@ uv run --script scripts/podcast.py pick-tts-source <slug>
 # → prints the exact tts.py command (synthesizes from <slug>.tts.txt, produced by llm-expand)
 ```
 
-**Multi-voice path:** `verify-tags` already emitted the `tts_multivoice.py` argv. You don't call `pick-tts-source` in this case. (In Mode 1, the wrapper runs the tts leaf command then runs `podcast.py metadata <slug>` to emit the `llm-metadata` envelope.)
+**Multi-voice path:** `verify-tags` already emits the `tts_multivoice.py` argv. You don't call `pick-tts-source` in this case.
 
 Run the printed command. `tts.py` / `tts_multivoice.py` flags:
 
@@ -227,7 +205,7 @@ All intermediate files are derived from a single `<slug>` that `podcast.py` owns
 | Final | `<slug>.m4a` |
 | PDF (fallback only) | `<slug>.pdf` |
 
-## Worked example (Mode 2, single voice)
+## Worked example (single voice)
 
 ```sh
 URL="https://example.com/posts/the-mythical-agent-month"
@@ -260,7 +238,7 @@ uv run --script "$S/scripts/podcast.py" assemble "<slug>"
 # → <slug>.m4a, intermediates deleted
 ```
 
-## Worked example (Mode 2, multi-voice)
+## Worked example (multi-voice)
 
 ```sh
 uv run --script "$S/scripts/podcast.py" plan "$URL" --dialogue --voice-map "HOST=female,GUEST=male"
@@ -279,22 +257,18 @@ uv run --script "$S/scripts/podcast.py" assemble "<slug>"
 
 ## Troubleshooting
 
-Recover in place — don't abort the pipeline. `podcast.py` commands exit non-zero and emit `ok: false` with a `reason`; read the envelope.
+For any `ok: false` envelope, read its `reason` and `hint` first — they name the problem and the exact next command. The notes below cover cases the envelope does not.
 
-**Setup** — run `podcast.py check-prereqs <input>` (or re-run `plan`) and act on its `hint`: it names exactly which tool is missing and the install command. Do not guess or hardcode an install command yourself — read the recommendation from the envelope and relay it to the user. `docker` missing is only relevant for URL inputs (the web2pdf fallback); with a PDF or text in hand, start at `ingest`.
+**Fetch (JS-heavy pages)** — `fetch`'s fallback bumps Gotenberg's wait delay automatically; if a page still loads blank, retry `fetch` with `WAIT_DELAY=15s` in the env (up to `30s`).
 
-**Step 1 (fetch)** — `fetch` exits 1 with `next.action: human` only if both web2txt *and* the web2pdf fallback fail; ask the user for a PDF or plain text and run `ingest`. For slow/JS-heavy pages the fallback bumps Gotenberg's wait delay automatically; if it still loads blank, retry `fetch` with `WAIT_DELAY=15s` in the env (up to `30s`).
+**Expand allowlist too strict** — a legitimate expansion flagged by `verify-expand` is a config gap, not a model error: loosen `assets/expand-allowlist.json` and document the addition.
 
-**Step 2 (PDF → text)** — corrupt/password-protected PDF, or image-only PDF with no selectable text → ask for an alternative source.
+**TTS prosody / OOM** — robotic prosody → different `--voice` (e.g. `male`, or `bm_lewis`) or `--speed 0.95`. `--voice` rejected → use an alias or full Kokoro id. OOM on a paragraph → break that paragraph up in the `.clean.txt`, re-run `expand`, then re-synthesize.
 
-**Step 3 (reformat)** — `verify` fails → redo the reformat for the offending region (chunked if needed), re-`verify`. After one retry the spine emits `human`; manually strip the obvious chrome and retry.
+**Multi-voice tag in wrong voice** — if a tag comes out in the wrong voice despite `verify-tags` passing, the bracketed tag doesn't match the `--voice TAG=VOICE` arg `verify-tags` emits (tags are case-sensitive, must be first on the paragraph) — re-confirm the voice map with the user and re-run `tag-dialogue`.
 
-**Step 4 (expand)** — `verify-expand` fails (missing content token / introduced `Speaker:` label / paragraph-count drop) → re-run `llm-expand` for the failing chunk; after one retry the spine emits `human`. If the allowlist is too strict (legit expansion flagged), loosen `assets/expand-allowlist.json` and document the addition.
+**Metadata defaults unwanted** — `assemble` fills empty `date` with today and falls back to sensible defaults for missing `title`/`artist`. If those defaults are wrong, re-run the metadata prompt with a longer excerpt including the byline, or edit `<slug>.meta.json` manually before `assemble`. (Description over 500 chars → `assemble` routes it to `<slug>.desc.txt` automatically; no action needed.)
 
-**Step 5 (TTS)** — robotic prosody → different `--voice` (e.g. `male`, or `bm_lewis`) or `--speed 0.95`. `--voice` rejected → use an alias or full Kokoro id. OOM on a paragraph → break that paragraph up in the `.clean.txt` and retry (then re-run `expand`). Multi-voice: if `verify-tags` rejects `<slug>.tagged.txt`, re-run `merge-tags`; if a tag came out in the wrong voice despite `verify-tags` passing, the bracketed tag didn't match the `--voice TAG=VOICE` arg `verify-tags` emitted (tags are case-sensitive, must be first on the paragraph) — re-confirm the voice map with the user and re-run `tag-dialogue`.
+**ffmpeg fails at assemble** — check disk space, or lower `--bitrate` via `wav2m4a.py`, or pass `--no-master` to isolate the mastering chain.
 
-**Step 6 (metadata)** — `date` missing → `assemble` substitutes today automatically. `title`/`artist` missing → re-run the metadata prompt with a longer excerpt including the byline, or edit `<slug>.meta.json` manually before `assemble`. The output shape is enforced by `assets/metadata-schema.json`.
-
-**Step 7 (assemble)** — ffmpeg fails → check disk space, lower `--bitrate` via `wav2m4a.py`, or `--no-master` to isolate the mastering chain. Description over 500 chars → `assemble` routes it to `<slug>.desc.txt` automatically; no action needed.
-
-**General** — debugging? `assemble --keep` retains intermediates (including `<slug>.log.jsonl`). You can start at any subcommand if you know the state; `--resume <slug>` (Mode 1) re-enters from the last logged envelope.
+**General** — `assemble --keep` retains intermediates (including `<slug>.log.jsonl`). You can start at any subcommand if you know the state; consult `<slug>.log.jsonl` to resume from the last logged envelope.
