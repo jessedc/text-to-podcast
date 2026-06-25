@@ -11,3 +11,17 @@ Books-Input/
 
 # Example output (reference data, not working files)
 examples/
+
+# Text-to-podcast working intermediates
+*.voices.json
+*.raw.txt
+*.clean.txt
+*.tts.txt
+*.tags.json
+*.tagged.txt
+*.meta.json
+*.desc.txt
+*.log.jsonl
+*.raw.[0-9][0-9][0-9].txt
+*.clean.[0-9][0-9][0-9].txt
+*.tts.[0-9][0-9][0-9].txt

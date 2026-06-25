@@ -5,21 +5,24 @@
 # ///
 """podcast.py — deterministic orchestrator for the text-to-podcast pipeline.
 
-The leaf transformations that need judgment (reformat, multivoice tag-hole
-assignment, metadata extraction) stay with the LLM. Everything mechanical —
-input classification, slug derivation, file naming, fallback wiring, chunking,
-dialogue/expansion detection AND application, multivoice tag building, TTS-source
-selection, date/description fixup, final assembly and cleanup — lives here.
+The leaf transformations that need judgment (reformat, expand, multivoice
+tag-hole assignment, metadata extraction) stay with the LLM. Everything
+mechanical — input classification, slug derivation, file naming, fallback wiring,
+chunking, multivoice tag building, TTS-source selection, date/description
+fixup, final assembly and cleanup — lives here. Expansion is an LLM slot
+(`llm-expand`) gated by a deterministic verifier (`verify-expand`) that
+consults `assets/expand-allowlist.json`. Multi-voice is declared upfront via
+`plan --dialogue [--voice-map ...]`, not auto-detected.
 
 Every subcommand prints a single JSON "state envelope" to stdout describing
 what just happened and what the next step is:
 
     {
       "slug": "...",
-      "stage": "raw|chunked|clean|tts|wav|m4a|done",
+      "stage": "raw|chunked|clean|tts|tagged|wav|m4a|done",
       "produced": ["<slug>.raw.txt"],
       "next": {
-        "action": "llm-reformat|llm-tag-dialogue|llm-metadata|cli|human|done",
+        "action": "llm-reformat|llm-expand|llm-tag-dialogue|llm-metadata|cli|human|done",
         "command": "...",     # shell command for the next step (when applicable)
         "prompt": "...",      # asset path, only for llm-* actions
         "inputs": [...],      # files the next step reads
@@ -30,8 +33,8 @@ what just happened and what the next step is:
 
 The LLM (or a shell loop, or a human) consumes `next` and decides what to run.
 This keeps orchestration deterministic while leaving the text-processing holes
-pluggable: a future `--llm <runner>` flag could fill the `llm-*` actions without
-changing this spine.
+pluggable: a `--llm <harness>` flag (wired up alongside the Mode 1 wrapper) can
+fill the `llm-*` actions without changing this spine.
 
 Stdlib only, so it runs under plain `python` (handy for tests) as well as
 `uv run --script`.
@@ -46,7 +49,6 @@ import re
 import shutil
 import subprocess
 import sys
-from collections import Counter
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -56,6 +58,8 @@ ASSETS_DIR = SCRIPTS_DIR.parent / "assets"
 
 REFORMAT_PROMPT = ASSETS_DIR / "reformat-prompt.md"
 METADATA_PROMPT = ASSETS_DIR / "metadata-prompt.md"
+EXPAND_PROMPT = ASSETS_DIR / "expand-prompt.md"
+EXPAND_ALLOWLIST = ASSETS_DIR / "expand-allowlist.json"
 
 
 def _asset_rel(p: Path) -> str:
@@ -66,6 +70,24 @@ def _asset_rel(p: Path) -> str:
 CHUNK_THRESHOLD = 3_000  # raw words above this ⇒ reformat in chunks
 DEFAULT_CHUNK_WORDS = 2_500
 DESCRIPTION_INLINE_LIMIT = 500
+
+# verify-expand thresholds (§6 predicate). Start strict; loosen via the
+# allowlist file based on observed false-failures.
+MAX_PARAGRAPH_DROP = 1
+MAX_SENTENCE_DROP_PCT = 0.05  # tts may drop <= 5% of clean's sentences
+CONTENT_TOKEN_MIN_LEN = 3
+# Small function-word stoplist so the content-token check doesn't flag missing
+# "the"/"and"/etc. Kept tiny on purpose — content words must survive.
+_TOKEN_STOPLIST = {
+    "the", "and", "but", "for", "are", "was", "were", "had", "has", "have",
+    "not", "all", "you", "your", "our", "out", "its", "his", "her", "she",
+    "him", "get", "got", "put", "use", "via", "per", "can", "may", "who",
+    "how", "why", "yet", "too", "any", "one", "two", "our", "their", "them",
+    "they", "this", "that", "than", "then", "from", "into", "with", "will",
+    "would", "could", "should", "does", "did", "has", "been", "being", "such",
+}
+# After this many retries on the same llm-* slot, give up and emit `human`.
+MAX_RETRY_BEFORE_HUMAN = 1
 
 
 # ─── file-naming convention ──────────────────────────────────────────────
@@ -99,6 +121,16 @@ class Paths:
     @property
     def tts(self) -> Path:
         return self.dir / f"{self.slug}.tts.txt"
+
+    def tts_chunk(self, i: int) -> Path:
+        return self.dir / f"{self.slug}.tts.{i:03d}.txt"
+
+    def existing_tts_chunks(self) -> list[Path]:
+        return sorted(self.dir.glob(f"{self.slug}.tts.[0-9][0-9][0-9].txt"))
+
+    @property
+    def voices(self) -> Path:
+        return self.dir / f"{self.slug}.voices.json"
 
     @property
     def wav(self) -> Path:
@@ -134,6 +166,7 @@ class Paths:
             self.raw,
             self.clean,
             self.tts,
+            self.voices,
             self.wav,
             self.desc,
             self.meta,
@@ -142,10 +175,10 @@ class Paths:
         ]
         i = 1
         while True:
-            rc, cc = self.raw_chunk(i), self.clean_chunk(i)
-            if not rc.exists() and not cc.exists():
+            rc, cc, tc = self.raw_chunk(i), self.clean_chunk(i), self.tts_chunk(i)
+            if not rc.exists() and not cc.exists() and not tc.exists():
                 break
-            out.extend([rc, cc])
+            out.extend([rc, cc, tc])
             i += 1
         return [p for p in out if p.exists()]
 
@@ -276,305 +309,244 @@ def needs_chunking(word_count: int, threshold: int = CHUNK_THRESHOLD) -> bool:
     return word_count > threshold
 
 
+# Speaker labels: `Label:` at the start of a line. Used by _extract_speakers,
+# tag_dialogue, merge_tags, verify_tags. Multi-voice is declared via
+# `plan --dialogue` (which writes <slug>.voices.json); the spine no longer
+# auto-detects dialogue.
 _SPEAKER_RE = re.compile(r"^([A-Z][A-Za-z0-9._'\-]{1,30}):\s", re.MULTILINE)
-_VOICE_POOL = ["female", "male"]
 
 
-def detect_dialogue(text: str, min_speakers: int = 2, min_turns: int = 3) -> dict:
-    """Heuristic: is this a multi-speaker transcript?
+def _extract_speakers(text: str) -> list[str]:
+    """Distinct leading `Label:` speakers in first-seen order.
 
-    Matches repeated `Speaker:` labels at the start of lines. Returns whether
-    dialogue was detected, the speakers, total turns, and a naive voice
-    suggestion (first speaker→female, second→male). The actual assignment is
-    confirmed by the user/LLM — this just flags it.
+    Matches paragraphs whose first line begins with `Label:`. Pure inspection
+    — it does not decide whether the text is "dialogue" (that is the user's
+    `--dialogue` declaration); it only enumerates the labels present.
     """
-    labels = _SPEAKER_RE.findall(text)
-    if not labels:
-        return {"dialogue": False, "speakers": [], "turns": 0}
-    counts = Counter(labels)
-    speakers = [s for s, _ in counts.most_common()]
-    if len(speakers) < min_speakers or sum(counts.values()) < min_turns:
-        return {"dialogue": False, "speakers": speakers, "turns": sum(counts.values())}
-    suggested: dict[str, str] = {}
-    for i, sp in enumerate(speakers[: len(_VOICE_POOL)]):
-        suggested[sp] = _VOICE_POOL[i]
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for m in _SPEAKER_RE.finditer(text):
+        label = m.group(1)
+        if label not in seen_set:
+            seen_set.add(label)
+            seen.append(label)
+    return seen
+
+
+def parse_voice_map(spec: str | None) -> dict[str, str] | None:
+    """Parse `--voice-map "HOST=female,GUEST=male"` into a dict.
+
+    Returns None when spec is None/empty. Raises ValueError on a malformed
+    pair so `plan` can surface a clear error.
+    """
+    if not spec:
+        return None
+    out: dict[str, str] = {}
+    for pair in spec.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        if "=" not in pair:
+            raise ValueError(f"bad voice-map pair {pair!r} (expected SPEAKER=voice)")
+        sp, v = pair.split("=", 1)
+        sp, v = sp.strip(), v.strip()
+        if not sp or not v:
+            raise ValueError(f"bad voice-map pair {pair!r} (empty speaker or voice)")
+        out[sp] = v
+    return out
+
+
+# ─── expansion allowlist (loaded lazily, cached) ─────────────────────────
+
+_ALLOWLIST_CACHE: tuple[str, dict] | None = None
+
+
+def load_expand_allowlist(path: Path = EXPAND_ALLOWLIST) -> dict:
+    """Load assets/expand-allowlist.json and normalize to {from_token: set(to_forms)}.
+
+    Token comparison is case-insensitive, so keys/values are lowercased. The
+    structure on disk is:
+        {"version": 1, "categories": [{"name": str, "pairs": [{from, to:[...]}]}]}
+    Raises a clear RuntimeError on malformed JSON or missing keys. Cached per
+    path so tests pointing at alternate files are not poisoned by the cache.
+    """
+    global _ALLOWLIST_CACHE
+    key = str(path)
+    if _ALLOWLIST_CACHE is not None and _ALLOWLIST_CACHE[0] == key:
+        return _ALLOWLIST_CACHE[1]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as e:
+        raise RuntimeError(f"expand allowlist not found: {path}") from e
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"expand allowlist is not valid JSON: {e}") from e
+    if not isinstance(raw, dict) or "categories" not in raw:
+        raise RuntimeError("expand allowlist missing top-level 'categories'")
+    table: dict[str, set[str]] = {}
+    for cat in raw["categories"]:
+        for pair in cat.get("pairs", []):
+            frm = pair.get("from")
+            tos = pair.get("to")
+            if not isinstance(frm, str) or not isinstance(tos, list):
+                raise RuntimeError(
+                    f"expand allowlist pair malformed: {pair!r}"
+                )
+            table.setdefault(frm.lower(), set()).update(t.lower() for t in tos)
+    _ALLOWLIST_CACHE = (key, table)
+    return table
+
+
+# ─── verify-expand predicate (deterministic) ─────────────────────────────
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_SENT_RE = re.compile(r"[.!?]+")
+
+
+def _content_tokens(text: str) -> set[str]:
+    """Lowercase alphanumeric tokens of length >= CONTENT_TOKEN_MIN_LEN, minus stoplist."""
     return {
-        "dialogue": True,
-        "speakers": speakers,
-        "turns": sum(counts.values()),
-        "suggested_voices": suggested,
+        t
+        for t in _TOKEN_RE.findall(text.lower())
+        if len(t) >= CONTENT_TOKEN_MIN_LEN and t not in _TOKEN_STOPLIST
     }
 
 
-# Expansion detection. scan_expansions finds candidates; apply_expansions applies
-# them wholesale (the closed-set maps are the sole authority on what expands, so
-# every emitted candidate is by construction a completely obvious expansion);
-# verify_expansions checks the result byte-for-byte. The LLM has no veto here —
-# if a token isn't in the maps, it isn't expanded, and the LLM reports the miss
-# rather than improvising.
-_UNIT_MAP = {
-    "GW": "gigawatts",
-    "MW": "megawatts",
-    "kW": "kilowatts",
-    "GB": "gigabytes",
-    "TB": "terabytes",
-    "MB": "megabytes",
-    "KB": "kilobytes",
-    "GHz": "gigahertz",
-    "MHz": "megahertz",
-    "Hz": "hertz",
-    "ms": "milliseconds",
-    "ns": "nanoseconds",
-    "µs": "microseconds",
-    "us": "microseconds",
-    "kg": "kilograms",
-    "km": "kilometers",
-    "cm": "centimeters",
-    "mm": "millimeters",
-}
-_ACRONYM_MAP = {
-    "YoY": "year over year",
-    "MoM": "month over month",
-    "QoQ": "quarter over quarter",
-    "WoW": "week over week",
-}
-_UNIT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s?("
-    + "|".join(re.escape(k) for k in sorted(_UNIT_MAP, key=len, reverse=True))
-    + r")\b"
-)
-_TILDE_NUM_RE = re.compile(r"~\s?(\d)")
-_QUARTER_RE = re.compile(r"\b(Q[1-4])\s+(\d{4})\b")
-_SYMBOL_RE = re.compile(r"[&±]")
+def _count_sentences(text: str) -> int:
+    # A rough sentence count: terminal-punctuation runs that end a non-empty chunk.
+    pieces = [p for p in _SENT_RE.split(text) if p.strip()]
+    return len(pieces)
+
+
+def _count_paragraphs(text: str) -> int:
+    return len([p for p in text.split("\n\n") if p.strip()])
+
+
+def _label_lines(text: str) -> set[str]:
+    """Set of distinct `Label:` labels appearing at the start of a line."""
+    return {m.group(1) for m in _SPEAKER_RE.finditer(text)}
 
 
 def _line_of(text: str, idx: int) -> int:
     return text.count("\n", 0, idx) + 1
 
 
-def scan_expansions(text: str) -> list[dict]:
-    """Return TTS-unfriendly tokens a speech-friendly expansion pass should apply.
+def verify_expand_check(clean: str, tts: str, allowlist: dict) -> tuple[bool, str]:
+    """Run the §6 content-preservation predicate. Returns (ok, reason).
 
-    Detection only. Each candidate carries a `start`/`end` character offset and a
-    `suggestion`, so apply_expansions can splice them in without re-finding them
-    and verify_expansions can recompute the expected output byte-for-byte.
+    First failure wins. The allowlist is the {from_token: set(to_forms)} table
+    from load_expand_allowlist (case-insensitive).
     """
-    out: list[dict] = []
-    for m in _UNIT_RE.finditer(text):
-        num, unit = m.group(1), m.group(2)
-        out.append(
-            {
-                "match": m.group(0),
-                "suggestion": f"{num} {_UNIT_MAP[unit]}",
-                "start": m.start(),
-                "end": m.end(),
-                "line": _line_of(text, m.start()),
-                "reason": "unit-glued",
-            }
+    # 1. No silent summarization: paragraph + sentence counts must not collapse.
+    c_paras, t_paras = _count_paragraphs(clean), _count_paragraphs(tts)
+    if c_paras - t_paras > MAX_PARAGRAPH_DROP:
+        return False, (
+            f"paragraph count dropped from {c_paras} to {t_paras} "
+            f"(max drop {MAX_PARAGRAPH_DROP}) — possible summarization"
         )
-    for m in _QUARTER_RE.finditer(text):
-        q, yr = m.group(1), m.group(2)
-        ordinals = {"Q1": "first", "Q2": "second", "Q3": "third", "Q4": "fourth"}
-        out.append(
-            {
-                "match": m.group(0),
-                "suggestion": f"the {ordinals[q]} quarter of {yr}",
-                "start": m.start(),
-                "end": m.end(),
-                "line": _line_of(text, m.start()),
-                "reason": "quarter-initialism",
-            }
-        )
-    for acro, expansion in _ACRONYM_MAP.items():
-        for m in re.finditer(rf"\b{re.escape(acro)}\b", text):
-            out.append(
-                {
-                    "match": acro,
-                    "suggestion": expansion,
-                    "start": m.start(),
-                    "end": m.end(),
-                    "line": _line_of(text, m.start()),
-                    "reason": "initialism",
-                }
+    c_sents, t_sents = _count_sentences(clean), _count_sentences(tts)
+    if c_sents:
+        drop = (c_sents - t_sents) / c_sents
+        if drop > MAX_SENTENCE_DROP_PCT:
+            return False, (
+                f"sentence count dropped from {c_sents} to {t_sents} "
+                f"({drop:.0%} > {MAX_SENTENCE_DROP_PCT:.0%}) — possible summarization"
             )
-    for m in _TILDE_NUM_RE.finditer(text):
-        out.append(
-            {
-                "match": m.group(0),
-                "suggestion": f"about {m.group(1)}",
-                "start": m.start(),
-                "end": m.end(),
-                "line": _line_of(text, m.start()),
-                "reason": "approx-symbol",
-            }
+
+    # 2. Content-token containment with allowlist.
+    clean_tokens = _content_tokens(clean)
+    tts_tokens = _content_tokens(tts)
+    tts_lower = tts.lower()
+    tts_token_set = set(tts_tokens)
+    for token in sorted(clean_tokens):
+        if token in tts_token_set:
+            continue
+        # Explained if an allowlist `from` relates to this token (the token IS the
+        # from form, or it is a number/symbol glued to one, e.g. "190gw" endswith
+        # "gw") and one of that entry's `to` forms appears anywhere in tts.
+        explained = False
+        for frm, tos in allowlist.items():
+            if not (token == frm or token.startswith(frm) or token.endswith(frm)):
+                continue
+            if any(t in tts_lower for t in tos):
+                explained = True
+                break
+        if explained:
+            continue
+        # report first unexplained missing token with a line number from clean
+        m = re.search(re.escape(token), clean, re.IGNORECASE)
+        line = _line_of(clean, m.start()) if m else 1
+        return False, (
+            f"content token {token!r} (line {line}) missing from tts "
+            f"and not explained by the expansion allowlist"
         )
-    for m in _SYMBOL_RE.finditer(text):
-        sym = m.group(0)
-        out.append(
-            {
-                "match": sym,
-                "suggestion": "and" if sym == "&" else "plus or minus",
-                "start": m.start(),
-                "end": m.end(),
-                "line": _line_of(text, m.start()),
-                "reason": "symbol",
-            }
+
+    # 3. No introduced Speaker: labels.
+    clean_labels = _label_lines(clean)
+    tts_labels = _label_lines(tts)
+    introduced = tts_labels - clean_labels
+    if introduced:
+        return False, (
+            f"introduced Speaker: label(s) {sorted(introduced)} — multivoice "
+            "tagging is a separate, later deterministic step"
         )
-    out.sort(key=lambda c: c["start"])
-    return out
+
+    return True, "ok"
 
 
-def _apply_edits(text: str, candidates: list[dict]) -> str | None:
-    """Splice candidate `suggestion`s into `text` at their `start`/`end` offsets.
-
-    Returns None (and is treated as a no-op) if any two candidate spans overlap.
-    Callers that need to surface the collision should detect overlap themselves.
-    """
-    edits = sorted(
-        ((c["start"], c["end"], c["suggestion"]) for c in candidates),
-        key=lambda t: t[0],
-    )
-    out: list[str] = []
-    cursor = 0
-    for start, end, repl in edits:
-        if start < cursor:
-            return None
-        out.append(text[cursor:start])
-        out.append(repl)
-        cursor = end
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def apply_expansions(slug: str, dir_: str | os.PathLike = ".") -> dict:
-    """Apply every scan_expansions candidate to <slug>.clean.txt → <slug>.tts.txt.
-
-    The closed-set maps are the sole authority on what expands, so every emitted
-    candidate is by construction a completely obvious expansion — the LLM has no
-    veto. When there are no candidates this writes <slug>.tts.txt as a verbatim
-    copy of <slug>.clean.txt, so the downstream synthesizer always reads the same
-    file name. Overlapping spans (which the current maps don't produce) abort.
-    """
-    p = paths(slug, dir_)
-    if not p.clean.exists():
-        return _fail(
-            slug,
-            stage="tts",
-            reason=f"{p.clean.name} not found",
-            hint="run podcast.py fetch/ingest + reformat + verify first",
-        )
-    text = p.clean.read_text(encoding="utf-8")
-    candidates = scan_expansions(text)
-    applied = _apply_edits(text, candidates)
-    if applied is None:
-        return _fail(
-            slug,
-            stage="tts",
-            reason="overlapping expansion spans — refusing to write a partial edit",
-            hint="report this to the user; the scan_expansions maps need adjusting",
-        )
-    p.tts.write_text(applied, encoding="utf-8")
-    return {
-        "slug": slug,
-        "stage": "tts",
-        "applied": len(candidates),
-        "produced": [str(p.tts)],
-        "next": {"action": "cli", "command": f"podcast.py verify-expansions {slug}"},
-    }
-
-
-def verify_expansions(slug: str, dir_: str | os.PathLike = ".") -> dict:
-    """Confirm <slug>.tts.txt == apply_expansions(<slug>.clean.txt) byte for byte.
-
-    Any divergence means <slug>.tts.txt was touched after apply_expansions wrote it
-    (by a human, an LLM, or a stale version). Surface the first diverging line and
-    point back at apply-expansions to regenerate.
-    """
-    p = paths(slug, dir_)
-    if not p.tts.exists() or not p.clean.exists():
-        return _fail(
-            slug,
-            stage="tts",
-            reason=(f"missing {'tts' if not p.tts.exists() else 'clean'} file"),
-            hint="run podcast.py apply-expansions <slug> first",
-        )
-    clean = p.clean.read_text(encoding="utf-8")
-    tts = p.tts.read_text(encoding="utf-8")
-    expected = _apply_edits(clean, scan_expansions(clean))
-    if tts == expected:
-        return {
-            "slug": slug,
-            "stage": "tts",
-            "ok": True,
-            "applied": len(scan_expansions(clean)),
-            "next": {
-                "action": "cli",
-                "command": f"podcast.py detect-dialogue {p.clean.name}",
-                "note": "metadata may be extracted from <slug>.clean.txt in parallel",
-            },
-        }
-    cl, tl = clean.splitlines(), tts.splitlines()
-    first_diff: str | None = None
-    for i in range(max(len(cl), len(tl))):
-        a = cl[i] if i < len(cl) else "<EOF>"
-        b = tl[i] if i < len(tl) else "<EOF>"
-        if a != b:
-            first_diff = f"line {i + 1}: expected {a!r}, got {b!r}"
-            break
-    return _fail(
-        slug,
-        stage="tts",
-        reason=f"<slug>.tts.txt diverges from deterministic apply: {first_diff}",
-        hint="re-run podcast.py apply-expansions <slug> to regenerate, then re-verify",
-    )
-
+# ─── multivoice tagging (reads <slug>.voices.json) ───────────────────────
 
 _TAG_PREFIX_RE = re.compile(r"^\[([^\]]+)\]\s*")
+
+
+def _read_voices(slug: str, dir_: str | os.PathLike = ".") -> dict | None:
+    """Load <slug>.voices.json. Returns None if absent (caller fails fast)."""
+    p = paths(slug, dir_)
+    if not p.voices.exists():
+        return None
+    return json.loads(p.voices.read_text(encoding="utf-8"))
 
 
 def tag_dialogue(slug: str, dir_: str | os.PathLike = ".") -> dict:
     """Inspect <slug>.tts.txt (or .clean.txt) for dialogue and pre-fill tags.json.
 
-    Splits the source into blank-line paragraphs and writes <slug>.tags.json with
-    one entry per paragraph: `{index, speaker}` for paragraphs whose leading
-    `Label:` matches a detected speaker, `{index, speaker: "?", text_preview}` for
-    everything else. The LLM's only job in this step is to fill the `?` slots
-    from the speakers list (a constrained choice, not a free-form rewrite).
-
-    When there are no holes, the envelope routes straight to merge-tags — the LLM
-    is not invoked at all.
+    Multi-voice must be declared via `plan --dialogue`, which wrote
+    <slug>.voices.json. Without it, this fails fast (`human`) — the user forgot
+    `--dialogue`. Splits the source into blank-line paragraphs and writes
+    <slug>.tags.json: `{index, speaker}` for paragraphs whose leading `Label:`
+    matches a declared speaker, `{index, speaker: "?", text_preview}` for
+    everything else. When there are no holes the envelope routes straight to
+    merge-tags; otherwise `llm-tag-dialogue` fills the `?` slots from the
+    declared speakers (a constrained choice, not a free-form rewrite).
     """
     p = paths(slug, dir_)
+    voices = _read_voices(slug, dir_)
+    if voices is None:
+        return _fail(
+            slug,
+            stage="clean",
+            reason=f"{p.voices.name} not found — multi-voice requires `plan --dialogue`",
+            hint="re-run plan with --dialogue [--voice-map HOST=female,GUEST=male]",
+        )
+    voice_map: dict[str, str] = voices.get("voice_map", {})
+    speakers = list(voice_map.keys())
+    speakers_set = set(speakers)
     src = p.tts if p.tts.exists() else p.clean
     if not src.exists():
         return _fail(
             slug,
             stage="clean",
             reason=f"no source text (neither {p.tts.name} nor {p.clean.name})",
-            hint="run apply-expansions first",
+            hint="run podcast.py expand <slug> first",
         )
     text = src.read_text(encoding="utf-8")
-    info = detect_dialogue(text)
-    if not info["dialogue"]:
-        return _fail(
-            slug,
-            stage="clean",
-            reason=(
-                f"not dialogue (speakers={info['speakers']}, turns={info['turns']}) — "
-                "nothing to tag"
-            ),
-            hint=(
-                "run podcast.py pick-tts-source <slug> for the single-voice path; "
-                "only call tag-dialogue when detect-dialogue returns dialogue:true"
-            ),
-        )
-    speakers = info["speakers"]
+    # Labels actually present in the text (for diagnostics / hole labeling).
+    present = _extract_speakers(text)
     paragraphs = text.split("\n\n")
     assignments: list[dict] = []
     holes: list[int] = []
     for i, para in enumerate(paragraphs):
         m = _SPEAKER_RE.match(para)
-        if m and m.group(1) in speakers:
+        if m and m.group(1) in speakers_set:
             assignments.append({"index": i, "speaker": m.group(1)})
         elif m:
             assignments.append(
@@ -597,7 +569,7 @@ def tag_dialogue(slug: str, dir_: str | os.PathLike = ".") -> dict:
             holes.append(i)
     payload = {
         "speakers": speakers,
-        "suggested_voices": info["suggested_voices"],
+        "voice_map": voice_map,
         "source": str(src),
         "assignments": assignments,
     }
@@ -609,13 +581,15 @@ def tag_dialogue(slug: str, dir_: str | os.PathLike = ".") -> dict:
         "stage": "clean",
         "dialogue": True,
         "speakers": speakers,
-        "suggested_voices": info["suggested_voices"],
+        "voice_map": voice_map,
+        "labels_present": present,
         "holes": holes,
         "produced": [str(p.tags_json)],
     }
     if holes:
         out["next"] = {
             "action": "llm-tag-dialogue",
+            "prompt": None,
             "inputs": [str(p.tags_json)],
             "output": str(p.tags_json),
             "note": (
@@ -703,8 +677,8 @@ def verify_tags(slug: str, dir_: str | os.PathLike = ".") -> dict:
     Checks: every non-blank paragraph begins with `[SPEAKER]` where SPEAKER is in
     the known speakers set; no residual `Speaker:` label lines. On success the
     envelope's `next.command` is the exact `tts_multivoice.py` argv — the voice
-    map comes from <slug>.tags.json, not from SKILL.md prose, so the LLM never
-    transcribes voice ids.
+    map comes from <slug>.tags.json (copied from <slug>.voices.json at tag time),
+    not from SKILL.md prose, so the LLM never transcribes voice ids.
     """
     p = paths(slug, dir_)
     if not p.tagged.exists() or not p.tags_json.exists():
@@ -716,7 +690,7 @@ def verify_tags(slug: str, dir_: str | os.PathLike = ".") -> dict:
         )
     payload = json.loads(p.tags_json.read_text(encoding="utf-8"))
     speakers = set(payload["speakers"])
-    suggested_voices = payload.get("suggested_voices", {})
+    voice_map = payload.get("voice_map", {})
     tagged = p.tagged.read_text(encoding="utf-8")
     bad: list[dict] = []
     residuals: list[int] = []
@@ -742,7 +716,7 @@ def verify_tags(slug: str, dir_: str | os.PathLike = ".") -> dict:
             ),
             hint="re-run podcast.py merge-tags <slug>; if still bad, re-run tag-dialogue",
         )
-    voice_args = " ".join(f"--voice {sp}={v}" for sp, v in suggested_voices.items())
+    voice_args = " ".join(f"--voice {sp}={v}" for sp, v in voice_map.items())
     cmd = (
         f"uv run --script scripts/tts_multivoice.py {p.tagged} {p.wav}"
         + (f" {voice_args}" if voice_args else "")
@@ -752,7 +726,7 @@ def verify_tags(slug: str, dir_: str | os.PathLike = ".") -> dict:
         "stage": "clean",
         "ok": True,
         "speakers": sorted(speakers),
-        "suggested_voices": suggested_voices,
+        "voice_map": voice_map,
         "produced": [str(p.tagged)],
         "next": {"action": "cli", "command": cmd},
     }
@@ -939,10 +913,11 @@ def verify(
     if ok:
         state["next"] = {
             "action": "cli",
-            "command": f"podcast.py apply-expansions {slug}",
+            "command": f"podcast.py expand {slug}",
             "note": (
-                "speech-friendly expansion is deterministic (apply → verify); "
-                "metadata extraction can run from <slug>.clean.txt in parallel"
+                "speech-friendly expansion is now an llm-expand slot gated by "
+                "verify-expand; metadata extraction can run from <slug>.clean.txt "
+                "in parallel with tts"
             ),
         }
     else:
@@ -1003,29 +978,197 @@ def merge_chunks(slug: str, dir_: str | os.PathLike = ".") -> dict:
     }
 
 
-def detect_dialogue_command(clean_path: str) -> dict:
-    text = Path(clean_path).read_text(encoding="utf-8")
-    info = detect_dialogue(text)
-    slug = Path(clean_path).stem.removesuffix(".clean")
-    out: dict = {"slug": slug, "stage": "clean", **info}
-    if info["dialogue"]:
-        out["next"] = {
-            "action": "human",
-            "note": (
-                "multi-speaker transcript detected; confirm the voice assignment "
-                f"{info['suggested_voices']} with the user, then run "
-                f"`podcast.py tag-dialogue {slug}` to begin deterministic tagging"
+# ─── expand / merge-expand / verify-expand ──────────────────────────────
+
+
+def expand(slug: str, dir_: str | os.PathLike = ".") -> dict:
+    """Emit the llm-expand plan for <slug>.clean.txt → <slug>.tts.txt.
+
+    Reuses the reformat path's chunking decision: if <slug>.clean.NNN.txt chunks
+    exist (the chunked reformat path), expand each chunk → <slug>.tts.NNN.txt and
+    point at merge-expand. If the clean text is large but no chunks exist yet,
+    chunk it now (same paragraph-boundary splitter). Otherwise single-shot
+    clean.txt → tts.txt → verify-expand.
+    """
+    p = paths(slug, dir_)
+    if not p.clean.exists():
+        return _fail(
+            slug,
+            stage="tts",
+            reason=f"{p.clean.name} not found",
+            hint="run podcast.py fetch/ingest + reformat + verify first",
+        )
+    existing = p.existing_clean_chunks()
+    if not existing and needs_chunking(count_words(p.clean.read_text(encoding="utf-8"))):
+        # Chunk the clean text now (reformat was single-shot but the text is big).
+        text = p.clean.read_text(encoding="utf-8")
+        for i, piece in enumerate(chunk_text(text), 1):
+            p.clean_chunk(i).write_text(piece, encoding="utf-8")
+        existing = p.existing_clean_chunks()
+
+    if existing:
+        inputs = [str(c) for c in existing]
+        outputs = [str(p.tts_chunk(i)) for i in range(1, len(existing) + 1)]
+        return {
+            "slug": slug,
+            "stage": "tts",
+            "chunked": True,
+            "chunks": len(existing),
+            "produced": [],
+            "next": {
+                "action": "llm-expand",
+                "prompt": _asset_rel(EXPAND_PROMPT),
+                "inputs": inputs,
+                "outputs": outputs,
+                "then": f"podcast.py merge-expand {slug}",
+                "note": "one llm-expand call per chunk; merge-expand concatenates",
+            },
+        }
+    # single-shot
+    return {
+        "slug": slug,
+        "stage": "tts",
+        "chunked": False,
+        "produced": [],
+        "next": {
+            "action": "llm-expand",
+            "prompt": _asset_rel(EXPAND_PROMPT),
+            "inputs": [str(p.clean)],
+            "output": str(p.tts),
+            "then": f"podcast.py verify-expand {slug}",
+        },
+    }
+
+
+def merge_expand(slug: str, dir_: str | os.PathLike = ".") -> dict:
+    """Concatenate <slug>.tts.NNN.txt → <slug>.tts.txt, then point at verify-expand."""
+    p = paths(slug, dir_)
+    chunks = p.existing_tts_chunks()
+    if not chunks:
+        return _fail(
+            slug,
+            stage="tts",
+            reason="no <slug>.tts.NNN.txt chunks found",
+            hint="run the per-chunk llm-expand calls first",
+        )
+    body = "\n\n".join(c.read_text(encoding="utf-8").strip() for c in chunks)
+    p.tts.write_text(body + "\n", encoding="utf-8")
+    return {
+        "slug": slug,
+        "stage": "tts",
+        "produced": [str(p.tts)],
+        "next": {"action": "cli", "command": f"podcast.py verify-expand {slug}"},
+    }
+
+
+def verify_expand(
+    slug: str, retry_count: int = 0, dir_: str | os.PathLike = "."
+) -> dict:
+    """Deterministic verifier for the llm-expand slot (§6 predicate).
+
+    Runs per-chunk when <slug>.tts.NNN.txt exists, else single-shot on tts.txt.
+    On failure of chunk *k*, narrows the retry to that chunk. After
+    MAX_RETRY_BEFORE_HUMAN retries, emits `human` with the full diagnostic.
+    """
+    p = paths(slug, dir_)
+    try:
+        allowlist = load_expand_allowlist()
+    except RuntimeError as e:
+        return _fail(slug, stage="tts", reason=str(e))
+
+    tts_chunks = p.existing_tts_chunks()
+    clean_chunks = p.existing_clean_chunks()
+
+    if tts_chunks and clean_chunks and len(tts_chunks) == len(clean_chunks):
+        # per-chunk verification
+        for k, (cpath, tpath) in enumerate(zip(clean_chunks, tts_chunks), 1):
+            clean = cpath.read_text(encoding="utf-8")
+            tts = tpath.read_text(encoding="utf-8")
+            ok, reason = verify_expand_check(clean, tts, allowlist)
+            if not ok:
+                return _expand_retry_or_human(
+                    slug, reason, retry_count, [str(cpath)], str(tpath)
+                )
+        produced = [str(p.tts)] if p.tts.exists() else []
+        return {
+            "slug": slug,
+            "stage": "tts",
+            "ok": True,
+            "chunks": len(tts_chunks),
+            "produced": produced,
+            "next": _after_expand_next(slug, p),
+        }
+
+    # single-shot
+    if not p.tts.exists():
+        return _fail(
+            slug,
+            stage="tts",
+            reason=f"{p.tts.name} not found",
+            hint="run podcast.py expand <slug> (and the llm-expand call) first",
+        )
+    src = p.clean if p.clean.exists() else (clean_chunks[0] if clean_chunks else None)
+    if src is None:
+        return _fail(slug, stage="tts", reason=f"{p.clean.name} not found")
+    clean = src.read_text(encoding="utf-8")
+    tts = p.tts.read_text(encoding="utf-8")
+    ok, reason = verify_expand_check(clean, tts, allowlist)
+    if not ok:
+        return _expand_retry_or_human(
+            slug, reason, retry_count, [str(src)], str(p.tts)
+        )
+    return {
+        "slug": slug,
+        "stage": "tts",
+        "ok": True,
+        "produced": [str(p.tts)],
+        "next": _after_expand_next(slug, p),
+    }
+
+
+def _after_expand_next(slug: str, p: Paths) -> dict:
+    """Route after a successful expand: single-voice vs. dialogue (voices.json)."""
+    if p.voices.exists():
+        return {"action": "cli", "command": f"podcast.py tag-dialogue {slug}"}
+    return {"action": "cli", "command": f"podcast.py pick-tts-source {slug}"}
+
+
+def _expand_retry_or_human(
+    slug: str, reason: str, retry_count: int, inputs: list[str], output: str
+) -> dict:
+    """Re-emit llm-expand for a narrowed scope, or give up to `human`."""
+    if retry_count >= MAX_RETRY_BEFORE_HUMAN:
+        return _fail(
+            slug,
+            stage="tts",
+            reason=f"verify-expand failed after {retry_count} retry/retries: {reason}",
+            hint=(
+                "the llm-expand output keeps failing the content-preservation "
+                "check; inspect the diff and expand manually, or loosen "
+                "assets/expand-allowlist.json"
             ),
-            "then": f"podcast.py tag-dialogue {slug}",
-        }
-    else:
-        p = paths(slug, ".")
-        out["next"] = {
-            "action": "cli",
-            "command": f"podcast.py pick-tts-source {slug}",
-            "note": f"single-voice render; metadata may be extracted from {p.clean.name} now",
-        }
-    return out
+        )
+    return {
+        "slug": slug,
+        "stage": "tts",
+        "ok": False,
+        "reason": reason,
+        "retry_count": retry_count + 1,
+        "next": {
+            "action": "llm-expand",
+            "prompt": _asset_rel(EXPAND_PROMPT),
+            "inputs": inputs,
+            "output": output,
+            "retry_count": retry_count + 1,
+            "then": (
+                f"podcast.py verify-expand {slug} --retry-count {retry_count + 1}"
+            ),
+            "reason": reason,
+        },
+    }
+
+
+# ─── assemble ───────────────────────────────────────────────────────────
 
 
 def assemble(
@@ -1081,19 +1224,51 @@ def assemble(
     }
 
 
-def plan(input_arg: str, dir_: str | os.PathLike = ".") -> dict:
+# ─── plan ────────────────────────────────────────────────────────────────
+
+
+def plan(
+    input_arg: str,
+    dir_: str | os.PathLike = ".",
+    *,
+    dialogue: bool = False,
+    voice_map: dict[str, str] | None = None,
+) -> dict:
     """Classify input, derive slug, check prerequisites, emit the stage plan.
 
-    This is the front door and the earliest fail-fast point: required tools
-    (uv/ffmpeg/espeak-ng) are probed before any stage runs, and docker is
-    probed only when the input is a URL (the web2pdf fallback). If a required
-    tool is missing, `ok` is false and `next` is a human action with the brew
-    hint — the stages are still listed for inspection.
+    When `dialogue` is True, writes <slug>.voices.json carrying the voice map
+    (defaulted to first declared speaker→female, second→male when voice_map is
+    None) and branches the stage list through tag-dialogue / tts_multivoice.
     """
     kind = classify_input(input_arg)
     slug = slugify_source(input_arg)
     p = paths(slug, dir_)
     prereqs = check_prerequisites(kind)
+
+    notices: list[str] = []
+    if dialogue:
+        vmap = voice_map
+        defaulted = False
+        if vmap is None:
+            # default: derive speakers from leading labels in the raw text if
+            # available, else placeholder HOST/GUEST. We can't read raw yet
+            # (fetch hasn't run), so use neutral placeholders the user can edit.
+            # The actual speakers are re-extracted at tag-dialogue time.
+            vmap = {"HOST": "female", "GUEST": "male"}
+            defaulted = True
+            notices.append(
+                "no --voice-map given; defaulted to HOST=female, GUEST=male. "
+                "Re-run plan with --voice-map \"SPEAKER=voice,...\" to override."
+            )
+        p.voices.write_text(
+            json.dumps(
+                {"dialogue": True, "voice_map": vmap, "defaulted": defaulted},
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
     stages = [
         {
             "name": "fetch-or-ingest",
@@ -1120,49 +1295,87 @@ def plan(input_arg: str, dir_: str | os.PathLike = ".") -> dict:
         },
         {
             "name": "expand",
-            "kind": "cli",
-            "command": f"podcast.py apply-expansions {slug}",
-            "then": f"podcast.py verify-expansions {slug}",
-            "note": (
-                "deterministic: scan_expansions candidates are applied wholesale; "
-                "<slug>.tts.txt is always produced (verbatim copy of <slug>.clean.txt "
-                "when there are no candidates)"
-            ),
+            "kind": "llm",
+            "prompt": _asset_rel(EXPAND_PROMPT),
+            "inputs": [str(p.clean)],
+            "output": str(p.tts),
+            "then": f"podcast.py verify-expand {slug}",
+            "note": "llm-expand (speech-friendly); gated by deterministic verify-expand",
         },
         {
-            "name": "expand-verify",
+            "name": "verify-expand",
             "kind": "cli",
-            "command": f"podcast.py verify-expansions {slug}",
+            "command": f"podcast.py verify-expand {slug}",
         },
-        {
-            "name": "detect-dialogue",
-            "kind": "cli",
-            "command": f"podcast.py detect-dialogue {p.clean.name}",
-            "note": (
-                "branches: dialogue:false → pick-tts-source (single-voice); "
-                "dialogue:true → user confirms voices, then tag-dialogue / merge-tags / "
-                "verify-tags / tts_multivoice.py"
-            ),
-        },
-        {"name": "tts", "kind": "cli", "command": f"podcast.py pick-tts-source {slug}"},
+    ]
+    if dialogue:
+        stages += [
+            {
+                "name": "tag-dialogue",
+                "kind": "cli",
+                "command": f"podcast.py tag-dialogue {slug}",
+                "note": (
+                    "writes <slug>.tags.json; if any paragraph has no leading "
+                    "Speaker: label, an llm-tag-dialogue step fills the holes"
+                ),
+            },
+            {
+                "name": "tag-holes",
+                "kind": "llm",
+                "prompt": None,
+                "conditional": "only if tag-dialogue reports holes",
+                "inputs": [str(p.tags_json)],
+                "output": str(p.tags_json),
+                "then": f"podcast.py merge-tags {slug}",
+            },
+            {
+                "name": "merge-tags",
+                "kind": "cli",
+                "command": f"podcast.py merge-tags {slug}",
+            },
+            {
+                "name": "verify-tags",
+                "kind": "cli",
+                "command": f"podcast.py verify-tags {slug}",
+            },
+            {
+                "name": "tts_multivoice",
+                "kind": "cli",
+                "command": "# emitted by verify-tags (tts_multivoice.py argv)",
+            },
+        ]
+    else:
+        stages += [
+            {
+                "name": "tts",
+                "kind": "cli",
+                "command": f"podcast.py pick-tts-source {slug}",
+                "note": "single-voice tts.py command",
+            },
+        ]
+    stages += [
         {
             "name": "metadata",
             "kind": "llm",
             "prompt": _asset_rel(METADATA_PROMPT),
             "inputs": [str(p.clean)],
             "output": str(p.meta),
-            "note": "runs in parallel with tts",
+            "note": "parallel-eligible with tts; Mode 1 runs it sequentially after tts",
         },
         {"name": "assemble", "kind": "cli", "command": f"podcast.py assemble {slug}"},
     ]
+
     first = stages[0]["command"]
     out: dict = {
         "slug": slug,
         "input_type": kind,
         "input": input_arg,
+        "dialogue": dialogue,
         "prerequisites": prereqs,
         "stages": stages,
     }
+    if notices:
+        out["notices"] = notices
     if prereqs["ok"]:
         out["next"] = {"action": "cli", "command": first}
     else:
@@ -1216,7 +1429,7 @@ STATE ENVELOPE
   Every subcommand prints one JSON object to stdout describing what happened
   and what to do next:
 
-    {"slug": "...", "stage": "raw|chunked|clean|verified|tts|wav|m4a|done",
+    {"slug": "...", "stage": "raw|chunked|clean|verified|tts|tagged|wav|m4a|done",
      "produced": ["<slug>.raw.txt", ...],
      "next": {"action": "...", "command": "...", "prompt": "...",
               "inputs": [...], "output": "...", "then": "..."}}
@@ -1226,38 +1439,51 @@ STATE ENVELOPE
 next.action VALUES
   cli              Run `next.command` yourself — no judgment needed.
   llm-reformat     Apply assets/reformat-prompt.md to `inputs` and write `output`.
+  llm-expand       Apply assets/expand-prompt.md to `inputs` (speech-friendly
+                   expansion, no summarizing) and write `output`; verify-expand
+                   checks it. The expansion allowlist (assets/expand-allowlist.json)
+                   lists the permitted from→to expansions.
   llm-tag-dialogue Fill the `speaker: "?"` slots in `inputs` (<slug>.tags.json) from
-                   the speakers list (use text_preview for context), write to `output`.
+                   the declared speakers (use text_preview for context), write to `output`.
   llm-metadata     Apply assets/metadata-prompt.md to `inputs` → <slug>.meta.json.
-  human            Ask the user (e.g. confirm a multi-voice voice map).
+  human            Ask the user (failure fallback / missing prerequisites).
   done             The .m4a exists; the pipeline is finished.
 
 DETERMINISTIC vs LLM
   podcast.py owns: input classification, slug, file naming, fallback wiring,
-    chunking, dialogue/expansion *detection* + *application*, multivoice tag
-    building, TTS-source selection, date & description fixup, assembly, cleanup.
-  The LLM owns: the two always-run text transforms (reformat, metadata) and the
-    conditional llm-tag-dialogue slot-filling. Everything the LLM needs — prompt
-    path, input files, output file, and the command to run afterward — is in the
-    envelope, so the LLM never re-derives it. The LLM never transcribes voice ids;
-    verify-tags builds the tts_multivoice.py argv from <slug>.tags.json.
+    chunking, multivoice tag building, TTS-source selection, date & description
+    fixup, assembly, cleanup, and the verify-expand content-preservation gate.
+  The LLM owns: reformat, expand, multivoice tag-hole assignment (conditional),
+    and metadata extraction. Everything the LLM needs — prompt path, input
+    files, output file, and the command to run afterward — is in the envelope, so
+    the LLM never re-derives it. The LLM never transcribes voice ids; verify-tags
+    builds the tts_multivoice.py argv from <slug>.tags.json.
+
+MULTI-VOICE IS DECLARED, NOT DETECTED
+  Pass `plan --dialogue [--voice-map "HOST=female,GUEST=male"]`. plan writes
+  <slug>.voices.json and routes through tag-dialogue → tts_multivoice. Without
+  --dialogue the single-voice path (pick-tts-source → tts.py) is used. There is
+  no auto-detection and no human voice-map confirmation gate.
 
 WORKED EXAMPLE (single voice)
   $ podcast.py plan https://example.com/post          # → stage list + first command
   $ podcast.py fetch https://example.com/post         # → <slug>.raw.txt, next=llm-reformat
   # (LLM applies assets/reformat-prompt.md → <slug>.clean.txt)
-  $ podcast.py verify <slug>.raw.txt <slug>.clean.txt # → next=cli (apply-expansions)
-  $ podcast.py apply-expansions <slug>                # → <slug>.tts.txt (deterministic)
-  $ podcast.py verify-expansions <slug>               # → next=cli (detect-dialogue)
-  $ podcast.py detect-dialogue <slug>.clean.txt       # → dialogue:false, next=cli (pick-tts-source)
-  $ podcast.py pick-tts-source <slug>                 # → prints the tts.py command (uses <slug>.tts.txt)
+  $ podcast.py verify <slug>.raw.txt <slug>.clean.txt # → next=cli (expand)
+  $ podcast.py expand <slug>                          # → next=llm-expand
+  # (LLM applies assets/expand-prompt.md → <slug>.tts.txt)
+  $ podcast.py verify-expand <slug>                   # → next=cli (pick-tts-source)
+  $ podcast.py pick-tts-source <slug>                  # → prints the tts.py command
   # (run tts.py; LLM applies assets/metadata-prompt.md → <slug>.meta.json)
   $ podcast.py assemble <slug>                        # → <slug>.m4a, intermediates deleted
 
 WORKED EXAMPLE (multi-voice)
-  ... up through verify-expansions as above ...
-  $ podcast.py detect-dialogue <slug>.clean.txt       # → dialogue:true, next=human (confirm voices)
-  $ podcast.py tag-dialogue <slug>                   # → <slug>.tags.json; if no holes → next=cli
+  $ podcast.py plan https://example.com/interview --dialogue --voice-map "HOST=female,GUEST=male"
+  ... fetch, reformat, verify as above ...
+  $ podcast.py expand <slug>                          # → next=llm-expand
+  # (LLM applies assets/expand-prompt.md → <slug>.tts.txt)
+  $ podcast.py verify-expand <slug>                   # → next=cli (tag-dialogue)
+  $ podcast.py tag-dialogue <slug>                    # → <slug>.tags.json; if no holes → next=cli
   # (LLM fills `speaker: "?"` slots in <slug>.tags.json, IF any; else skip)
   $ podcast.py merge-tags <slug>                     # → <slug>.tagged.txt
   $ podcast.py verify-tags <slug>                    # → prints the tts_multivoice.py command
@@ -1267,8 +1493,8 @@ WORKED EXAMPLE (multi-voice)
 
 FILE NAMING (all derived from <slug>)
   <slug>.raw.txt   <slug>.raw.NNN.txt    <slug>.clean.txt   <slug>.clean.NNN.txt
-  <slug>.tts.txt   <slug>.tags.json   <slug>.tagged.txt
-  <slug>.wav   <slug>.m4a   <slug>.desc.txt   <slug>.meta.json
+  <slug>.tts.txt   <slug>.tts.NNN.txt   <slug>.voices.json   <slug>.tags.json
+  <slug>.tagged.txt   <slug>.wav   <slug>.m4a   <slug>.desc.txt   <slug>.meta.json
 """
 
 
@@ -1278,14 +1504,15 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Deterministic orchestrator for the text-to-podcast pipeline.\n\n"
             "Owns every mechanical decision (input classification, slug, file naming, "
-            "fallback wiring, chunking, dialogue/expansion detection AND application, "
-            "multivoice tag building, TTS-source selection, date/description fixup, "
-            "assembly, cleanup) and shells out to the leaf scripts in scripts/ for the "
-            "actual transforms. The LLM only fills three text slots: reformat, "
-            "multivoice tag-hole assignments (conditional), and metadata extraction. "
-            "Every command prints a JSON state envelope telling the LLM exactly which "
-            "prompt to apply to which files and what to run next. Stdlib only — runs "
-            "under plain `python3` or `uv run --script`."
+            "fallback wiring, chunking, multivoice tag building, TTS-source selection, "
+            "date/description fixup, the verify-expand gate, assembly, cleanup) and "
+            "shells out to the leaf scripts in scripts/ for the actual transforms. The "
+            "LLM only fills four text slots: reformat, expand, multivoice tag-hole "
+            "assignments (conditional), and metadata extraction. Every command prints a "
+            "JSON state envelope telling the LLM exactly which prompt to apply to which "
+            "files and what to run next. Multi-voice is declared via `plan --dialogue`, "
+            "not auto-detected. Stdlib only — runs under plain `python3` or "
+            "`uv run --script`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=_HELP_EPILOG,
@@ -1310,10 +1537,20 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Classify an input (URL, PDF, or plain text), derive its slug, and emit "
             "the ordered stage list with file names and which stages are CLI vs LLM. "
-            "The front door — run this first to see the whole pipeline for a given input."
+            "The front door — run this first to see the whole pipeline for a given input. "
+            "Pass --dialogue (with optional --voice-map) for multi-voice inputs."
         ),
     )
     s.add_argument("input", help="A URL, a .pdf path, or a plain-text file path.")
+    s.add_argument(
+        "--dialogue",
+        action="store_true",
+        help="Declare a multi-voice input; routes through tag-dialogue / tts_multivoice.",
+    )
+    s.add_argument(
+        "--voice-map",
+        help='Voice map, e.g. "HOST=female,GUEST=male". Default: first→female, second→male.',
+    )
 
     s = add(
         "slug",
@@ -1399,8 +1636,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run checkclean.py on raw vs clean.",
         description=(
             "Run checkclean.py to confirm the LLM reformat preserved the raw text "
-            "(no novel words, >=50% retention). On success, advance to apply-expansions "
-            "(deterministic); on failure, point back at re-reformatting the offending region."
+            "(no novel words, >=50% retention). On success, advance to expand (the "
+            "llm-expand slot); on failure, point back at re-reformatting the offending region."
         ),
     )
     s.add_argument("raw", help="Path to the raw text (input to the reformat).")
@@ -1408,65 +1645,59 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--slug", help="Slug, for traceability in the emitted state.")
 
     s = add(
-        "scan-expansions",
-        help="Find TTS-unfriendly tokens (inspection only).",
+        "expand",
+        help="Emit the llm-expand plan (speech-friendly expansion).",
         description=(
-            "Scan clean text for TTS-unfriendly tokens (190GW, 35ms, Q1 2028, YoY, "
-            "~50, &, +/-) and emit candidates with line numbers, character offsets, "
-            "and suggested expansions. Inspection only — apply-expansions and "
-            "verify-expansions are what write and check <slug>.tts.txt. Use this to "
-            "audit what would change without touching files."
-        ),
-    )
-    s.add_argument("clean", help="Path to the cleaned text to scan.")
-
-    s = add(
-        "apply-expansions",
-        help="Apply every expansion candidate → <slug>.tts.txt.",
-        description=(
-            "Read <slug>.clean.txt, scan for TTS-unfriendly tokens, and write "
-            "<slug>.tts.txt with every candidate applied wholesale. The closed-set "
-            "maps are the sole authority on what expands, so this needs no judgment. "
-            "With no candidates the output is a verbatim copy of <slug>.clean.txt, so "
-            "downstream always reads <slug>.tts.txt. Run verify-expansions next."
+            "Read <slug>.clean.txt and emit the llm-expand plan: apply "
+            "assets/expand-prompt.md to produce <slug>.tts.txt (or per-chunk "
+            "<slug>.tts.NNN.txt when the reformat path chunked). Expansion is an LLM "
+            "slot gated by verify-expand. Reuses the reformat path's chunking decision."
         ),
     )
     s.add_argument("slug", help="The slug to expand into <slug>.tts.txt.")
 
     s = add(
-        "verify-expansions",
-        help="Confirm <slug>.tts.txt matches deterministic apply.",
+        "merge-expand",
+        help="Concatenate tts chunks → tts.txt.",
         description=(
-            "Recompute the expected <slug>.tts.txt from <slug>.clean.txt and "
-            "compare byte for byte. Any divergence means the file was edited after "
-            "apply-expansions wrote it; surface the first diverging line and point "
-            "back at apply-expansions. On success, advance to detect-dialogue."
+            "Concatenate <slug>.tts.NNN.txt (produced by the per-chunk llm-expand calls) "
+            "into <slug>.tts.txt, then point at verify-expand. The expand counterpart to "
+            "merge-chunks."
+        ),
+    )
+    s.add_argument("slug", help="The slug whose tts chunks should be merged.")
+
+    s = add(
+        "verify-expand",
+        help="Deterministic content-preservation check for llm-expand.",
+        description=(
+            "Verify <slug>.tts.txt against <slug>.clean.txt (or per-chunk) using the §6 "
+            "predicate: no silent summarization (paragraph/sentence counts), every "
+            "content token of clean is present in tts or explained by "
+            "assets/expand-allowlist.json, and no Speaker: labels were introduced. On "
+            "failure, re-emits llm-expand for the failing chunk with a reason and "
+            "retry_count; after one retry, emits human. Pass --retry-count N to thread "
+            "the retry counter from the driver loop."
         ),
     )
     s.add_argument("slug", help="The slug whose tts.txt is being verified.")
-
-    s = add(
-        "detect-dialogue",
-        help="Detect multi-speaker transcripts.",
-        description=(
-            "Heuristic: is this a multi-speaker transcript (repeated `Speaker:` "
-            "labels)? If yes, emit the speakers and a suggested voice map and hand to "
-            "the user to confirm (then run tag-dialogue); if no, advance to "
-            "single-voice TTS via pick-tts-source."
-        ),
+    s.add_argument(
+        "--retry-count",
+        type=int,
+        default=0,
+        help="Retry count threaded by the driver (default 0).",
     )
-    s.add_argument("clean", help="Path to the cleaned text to inspect.")
 
     s = add(
         "tag-dialogue",
-        help="Pre-fill <slug>.tags.json from detected speakers.",
+        help="Pre-fill <slug>.tags.json from declared speakers.",
         description=(
-            "Split <slug>.tts.txt (or <slug>.clean.txt) into paragraphs and write "
-            "<slug>.tags.json: {index, speaker} for paragraphs whose leading "
-            "`Label:` matches a detected speaker, {index, speaker: '?', text_preview} "
-            "for everything else. When there are no holes the envelope routes "
-            "straight to merge-tags; otherwise the LLM fills the '?' slots from the "
-            "speakers list, then runs merge-tags."
+            "Requires <slug>.voices.json (written by `plan --dialogue`). Splits "
+            "<slug>.tts.txt (or .clean.txt) into paragraphs and writes <slug>.tags.json: "
+            "{index, speaker} for paragraphs whose leading `Label:` matches a declared "
+            "speaker, {index, speaker: '?', text_preview} for everything else. Fails "
+            "fast (human) if voices.json is missing. When there are no holes the envelope "
+            "routes straight to merge-tags; otherwise the LLM fills the '?' slots."
         ),
     )
     s.add_argument("slug", help="The slug to tag.")
@@ -1528,8 +1759,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run wav2m4a and clean up intermediates.",
         description=(
             "Run wav2m4a.py with the finalized metadata to produce <slug>.m4a, then "
-            "delete intermediate files (.pdf/.raw.txt/.clean.txt/.tts.txt/.wav/.desc.txt/"
-            ".meta.json and any chunk files). Pass --keep to retain them for debugging."
+            "delete intermediate files (.pdf/.raw.txt/.clean.txt/.tts.txt/.voices.json/"
+            ".tags.json/.tagged.txt/.wav/.desc.txt/.meta.json and any chunk files). "
+            "Pass --keep to retain them for debugging."
         ),
     )
     s.add_argument("slug", help="The slug to assemble into the final .m4a.")
@@ -1550,7 +1782,13 @@ def main(argv: list[str] | None = None) -> int:
     d = args.dir
 
     if args.cmd == "plan":
-        return _emit(plan(args.input, d))
+        try:
+            vmap = parse_voice_map(args.voice_map)
+        except ValueError as e:
+            ap.error(str(e))
+        return _emit(
+            plan(args.input, d, dialogue=args.dialogue, voice_map=vmap)
+        )
     if args.cmd == "slug":
         return _emit({"slug": slugify_source(args.input), "next": {"action": "done"}})
     if args.cmd == "check-prereqs":
@@ -1568,30 +1806,12 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(merge_chunks(args.slug, d))
     if args.cmd == "verify":
         return _emit(verify(args.raw, args.clean, getattr(args, "slug", None)))
-    if args.cmd == "scan-expansions":
-        text = Path(args.clean).read_text(encoding="utf-8")
-        slug = Path(args.clean).stem.removesuffix(".clean")
-        return _emit(
-            {
-                "slug": slug,
-                "stage": "clean",
-                "candidates": scan_expansions(text),
-                "next": {
-                    "action": "cli",
-                    "command": f"podcast.py apply-expansions {slug}",
-                    "note": (
-                        "inspection only — apply-expansions applies these "
-                        "wholesale to write <slug>.tts.txt, then verify-expansions"
-                    ),
-                },
-            }
-        )
-    if args.cmd == "apply-expansions":
-        return _emit(apply_expansions(args.slug, d))
-    if args.cmd == "verify-expansions":
-        return _emit(verify_expansions(args.slug, d))
-    if args.cmd == "detect-dialogue":
-        return _emit(detect_dialogue_command(args.clean))
+    if args.cmd == "expand":
+        return _emit(expand(args.slug, d))
+    if args.cmd == "merge-expand":
+        return _emit(merge_expand(args.slug, d))
+    if args.cmd == "verify-expand":
+        return _emit(verify_expand(args.slug, retry_count=args.retry_count, dir_=d))
     if args.cmd == "tag-dialogue":
         return _emit(tag_dialogue(args.slug, d))
     if args.cmd == "merge-tags":
