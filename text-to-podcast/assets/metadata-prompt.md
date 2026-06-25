@@ -1,6 +1,6 @@
 You receive cleaned article or document text. Extract podcast metadata from it.
 
-Output ONLY a single JSON object with exactly these four fields:
+The output shape is formally defined in `assets/metadata-schema.json` (enforced by the claude adapter's `--json-schema` flag). Emit ONLY a single JSON object with exactly these four fields:
 
 - `title` — the article or document title, taken verbatim from the text (usually the first heading or an explicit title line). Required.
 - `artist` — the primary author byline if present (e.g. "by Jane Doe"); if multiple authors, join them with `, ` in a single string; if no author is discoverable, use `"Unknown"`.

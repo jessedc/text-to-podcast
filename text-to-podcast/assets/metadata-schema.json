@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "text-to-podcast metadata",
+  "description": "JSON Schema for the llm-metadata slot output, enforced by the claude adapter's --json-schema flag. Mirrors the rules in assets/metadata-prompt.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "artist", "description", "date"],
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "The article or document title, taken verbatim from the text. Non-empty."
+    },
+    "artist": {
+      "type": "string",
+      "description": "The primary author byline if present; multiple authors joined with ', '; 'Unknown' if none is discoverable."
+    },
+    "description": {
+      "type": "string",
+      "description": "A neutral 1-2 sentence third-person summary, at most 280 characters.",
+      "maxLength": 280
+    },
+    "date": {
+      "type": "string",
+      "description": "Publication date as YYYY-MM-DD if discoverable, otherwise the empty string (the caller substitutes today's date).",
+      "pattern": "^([0-9]{4}-[0-9]{2}-[0-9]{2})?$"
+    }
+  }
+}
