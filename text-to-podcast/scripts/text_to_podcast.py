@@ -189,7 +189,13 @@ def _interpret_claude(slot: str, r: subprocess.CompletedProcess) -> tuple[bool, 
 
 
 def _interpret_pi(slot: str, r: subprocess.CompletedProcess) -> tuple[bool, str, str]:
-    # NDJSON event stream; take the last assistant message_end content text.
+    """pi: text slots print plain stdout (default --mode text); only --mode json
+    (metadata) emits an NDJSON event stream. Branch on the slot."""
+    if slot != "metadata":
+        # text mode: stdout is the result text directly.
+        ok = r.returncode == 0 and bool(r.stdout.strip())
+        return (ok, r.stdout, "text" if ok else "empty-or-error")
+    # --mode json: NDJSON event stream; take the last assistant message_end text.
     last_assistant = ""
     saw_agent_end = False
     for line in r.stdout.splitlines():
@@ -455,15 +461,13 @@ def drive(
         if action and action.startswith("llm-"):
             _print_envelope(env, out, dry_run=dry_run, prefix="[llm] ")
             if dry_run:
-                # don't exec; show the rendered argv, then advance to then if present
+                # In dry-run the llm-* slot is not exec'd, so its output is never
+                # produced and downstream cli stages (verify/verify-expand) that
+                # depend on it cannot run. Per §8.5, print the rendered argv and stop
+                # (deterministic stages before this point — fetch/ingest/chunk — ran).
                 llm = nxt.get("llm", {}) or {}
                 _print_argv(llm.get("argv"), out)
-                then = nxt.get("then")
-                env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=True, keep=keep) if then else None
-                if env is None:
-                    return 0
-                _print_envelope(env, out, dry_run=dry_run)
-                continue
+                return 0
             res = run_adapter(env, workdir, dry_run=False)
             _print_adapter_result(res, out)
             if not res["ok"]:

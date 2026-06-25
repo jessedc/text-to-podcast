@@ -188,20 +188,22 @@ def test_run_adapter_pi_parses_message_end(tmp_path, monkeypatch):
     inp = tmp_path / "in.txt"
     inp.write_text("body")
     out = tmp_path / "out.txt"
-    env = {"slug": "x", "next": {"action": "llm-expand", "inputs": [str(inp)], "output": str(out),
-                                 "llm": {"harness": "pi", "argv": ["pi", "-p", "expanded", "--mode", "json"]}}}
+    env = {"slug": "x", "next": {"action": "llm-metadata", "inputs": [str(inp)], "output": str(out),
+                                 "llm": {"harness": "pi", "argv": ["pi", "-p", "metadata", "--mode", "json"]}}}
+    payload = json.dumps({"title": "T"})
     events = "\n".join([
         json.dumps({"type": "session"}),
         json.dumps({"type": "message_end", "message": {"role": "assistant",
-                   "content": [{"type": "text", "text": "EXPANDED TEXT"}]}}),
+                   "content": [{"type": "text", "text": payload}]}}),
         json.dumps({"type": "agent_end", "messages": [{"role": "assistant",
-                   "content": [{"type": "text", "text": "EXPANDED TEXT"}]}]}),
+                   "content": [{"type": "text", "text": payload}]}]}),
     ])
     monkeypatch.setattr(t2p.subprocess, "run",
                         lambda a, **k: subprocess.CompletedProcess(a, 0, stdout=events))
     res = t2p.run_adapter(env, str(tmp_path))
     assert res["ok"] is True
-    assert out.read_text() == "EXPANDED TEXT"
+    assert res["subtype"] == "agent_end"
+    assert out.read_text() == payload
 
 
 # ─── driver loop happy paths ─────────────────────────────────────────────

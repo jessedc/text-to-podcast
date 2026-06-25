@@ -271,3 +271,58 @@ assumptions were corrected by empirical findings:
 opencode's runtime behavior (event stream shape, `{file:...}` resolution under
 `--dir`) is documented from `--help` + official docs and will be confirmed in
 Phase 8 integration; the adapter is written to the documented shape.
+---
+
+## Phase 8 — integration validation results (2026-06-25)
+
+### 8.5 `--dry-run` (validated, all three adapters)
+Ran `text_to_podcast.py <local .txt> --dry-run --llm {claude,pi,opencode}` on a
+small local text file (no network — `ingest` copies). The wrapper ran the
+deterministic `plan`/`ingest` stages and printed the rendered `next.llm.argv` for
+the first llm-* slot, then stopped (dry-run does not exec llm-* or tts, and
+downstream cli stages that depend on missing llm outputs cannot run). Eyeballed
+argv shapes match the finalized HARNOTES blocks:
+- claude: `claude -p <instr> --output-format json --system-prompt-file <abs>
+  --tools Read,Glob,Grep --permission-mode plan --bare --max-turns 8`
+- pi: `pi -p <instr> --system-prompt <inlined prompt> --tools read,grep,find,ls
+  --no-session -nc @<input>`
+- opencode: `opencode run --format json --dangerously-skip-permissions -f <input>
+  <instr> --agent t2p-reformat --dir <workdir>`
+
+### 8.3 `pi` adapter real smoke (validated, reformat slot)
+Ran `run_adapter` with a real `pi` call (local ollama provider `glm-5.2:cloud`).
+The wrapper exec'd the pi argv, captured stdout, and wrote `next.output`
+correctly. **This caught a real Phase 0/2 bug:** pi in **text mode** (the default,
+used for reformat/expand/tag-dialogue) prints plain text to stdout — NOT the
+NDJSON event stream. Only `--mode json` (metadata slot) emits NDJSON. The
+`_interpret_pi` helper originally assumed NDJSON for every slot and returned
+`ok=False` ("no-agent_end"). Fixed: `_interpret_pi` now branches on slot — text
+slots take stdout as-is (`ok = returncode==0 and stdout non-empty`), the metadata
+slot parses the NDJSON stream for `agent_end`/`message_end`. HARNOTES §0.2.1 is
+corrected accordingly: the `agent_end` success signal applies only to `--mode
+json`; text slots use plain stdout + exit code.
+
+Model-quality note: the local ollama model truncated the body in this smoke
+(dropped the final sentences). That is exactly what the deterministic `verify`
+(checkclean) gate exists to catch — word retention would fall below 50% and the
+spine would re-emit `llm-reformat` (then `human`). The adapter *wiring* is
+correct; a stronger model (claude/pi with a capable provider) is needed for real
+runs.
+
+### Items requiring real harness credentials / heavy deps (manual checklist)
+The following need resources not exercised here and are left as a manual
+runbook for the user (credentials/network/kokoro weights/ffmpeg):
+- **8.1 / 8.2** Mode 1 full end-to-end with `claude` (needs `ANTHROPIC_API_KEY`
+  for `--bare`; OAuth won't work) and `pi`, single-voice and `--dialogue
+  --voice-map` multi-voice, including real fetch + Kokoro TTS + ffmpeg mastering.
+- **8.4** `opencode` adapter full smoke (validates bundled-config materialization
+  + the event-stream parser against a real provider). The argv shape and
+  materializer are unit-tested; the live event-stream shape is best-effort and
+  may need adjustment per opencode version.
+- **8.6** `--resume` after interrupting mid-pipeline (kill after `verify`, resume,
+  assert it continues from `expand`). The resume path is unit-tested with a
+  faked log; a live interrupt test is manual.
+- **8.7** Mode 2 dry run: walk the updated `SKILL.md` flow as the agent and confirm
+  it fills `llm-*` slots and ignores `next.llm`.
+- **8.8** `verify-expand` false-failure rate across ~5 diverse real inputs; loosen
+  `assets/expand-allowlist.json` if the strict allowlist over-rejects.
