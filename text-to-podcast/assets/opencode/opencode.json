@@ -1,0 +1,37 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agent": {
+    "t2p-reformat": {
+      "description": "text-to-podcast reformat slot: clean raw text for TTS, preserving body content verbatim.",
+      "mode": "all",
+      "prompt": "{file:../reformat-prompt.md}"
+    },
+    "t2p-expand": {
+      "description": "text-to-podcast expand slot: make cleaned text speech-friendly per the allowlist, preserving meaning.",
+      "mode": "all",
+      "prompt": "{file:../expand-prompt.md}"
+    },
+    "t2p-metadata": {
+      "description": "text-to-podcast metadata slot: extract podcast metadata JSON from cleaned text.",
+      "mode": "all",
+      "prompt": "{file:../metadata-prompt.md}"
+    },
+    "t2p-tag-dialogue": {
+      "description": "text-to-podcast tag-dialogue slot: fill speaker '?' slots in tags JSON only.",
+      "mode": "all",
+      "prompt": "{file:../tag-dialogue-prompt.md}"
+    }
+  },
+  "permission": {
+    "read": "allow",
+    "glob": "allow",
+    "grep": "allow",
+    "list": "allow",
+    "edit": "deny",
+    "bash": "deny",
+    "task": "deny",
+    "webfetch": "deny",
+    "websearch": "deny",
+    "todowrite": "deny"
+  }
+}
