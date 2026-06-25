@@ -117,9 +117,23 @@ The four LLM-driven steps use the prompts/data in `text-to-podcast/assets/`:
 
 > I have a PDF of a long research paper, can you produce a podcast version with proper metadata?
 
+> Here's a plain-text file of an essay — turn it into a podcast episode: notes.txt
+
 > Convert the cleaned-up article in `article.clean.txt` to speech using the male voice.
 
 > Turn this interview transcript into a podcast with a different voice for each speaker.
+
+Multi-voice is **declared upfront, not auto-detected** — say so in your prompt so the agent passes `--dialogue` (and optionally `--voice-map`) to `plan`. The more specific you are about speakers and voices, the less the agent defaults:
+
+> This transcript is a two-person dialogue — render it multi-voice, a different voice for each speaker.
+
+> It's an interview with a host and a guest. Make the host female and the guest male.
+
+> This is a panel with three speakers: ALICE, BOB, and CAROL. Use ALICE=female, BOB=male, CAROL=female.
+
+> Turn this Q&A transcript into a podcast. The speakers are labelled INTERVIEWER and CANDIDATE in the text — give INTERVIEWER the British male voice and CANDIDATE the American female voice.
+
+If you only say "different voice for each speaker" without naming them, the agent runs `plan --dialogue` with the default `HOST=female, GUEST=male` voice map and prints a non-blocking notice; `tag-dialogue` re-extracts the actual `Label:` speakers from the transcript later, so the placeholder names don't have to match the labels verbatim — only the voice ids (`female`/`male`/Kokoro ids) are carried through to synthesis.
 
 > Generate the cover-text metadata for this article and package the WAV I already have into an M4A.
 
