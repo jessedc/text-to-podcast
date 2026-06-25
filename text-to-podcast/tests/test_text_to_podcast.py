@@ -346,3 +346,35 @@ def test_driver_retries_then_human_on_repeated_verify_expand_failure(tmp_path, m
     assert rc == 1  # human 'q' → quit
     # exactly two verify-expand calls (retry then give-up)
     assert failing.count == 2
+
+
+# ─── --model injection ──────────────────────────────────────────────────────
+
+
+def test_inject_model_pi():
+    base = ["pi", "-p", "x", "--system-prompt", "y"]
+    out = t2p._inject_model(base, "pi", "ollama/glm-5.2:cloud")
+    assert out == ["pi", "--model", "ollama/glm-5.2:cloud", "-p", "x", "--system-prompt", "y"]
+
+
+def test_inject_model_opencode():
+    base = ["opencode", "run", "--format", "json", "-f", "in", "x", "--agent", "t2p-reformat", "--dir", "w"]
+    out = t2p._inject_model(base, "opencode", "vllm/nvidia/Qwen3.6-35B-A3B-NVFP4")
+    assert out == ["opencode", "run", "--model", "vllm/nvidia/Qwen3.6-35B-A3B-NVFP4", "--format", "json", "-f", "in", "x", "--agent", "t2p-reformat", "--dir", "w"]
+
+
+def test_run_adapter_injects_model_into_pi_call(tmp_path, monkeypatch):
+    inp = tmp_path / "in.txt"; inp.write_text("body")
+    out = tmp_path / "out.txt"
+    env = {"slug": "x", "next": {"action": "llm-reformat", "inputs": [str(inp)], "output": str(out),
+                                 "llm": {"harness": "pi", "argv": ["pi", "-p", "x", "--system-prompt", "y"]}}}
+    captured = {}
+    def fake_run(argv, **kw):
+        captured["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, stdout="OUT")
+    monkeypatch.setattr(t2p.subprocess, "run", fake_run)
+    res = t2p.run_adapter(env, str(tmp_path), model="ollama/glm-5.2:cloud")
+    assert res["ok"] is True
+    assert "--model" in captured["argv"]
+    assert captured["argv"][captured["argv"].index("--model") + 1] == "ollama/glm-5.2:cloud"
+    assert out.read_text() == "OUT"

@@ -105,7 +105,17 @@ def _cmd_tokens(command: str) -> list[str]:
 # ─── adapter execution ──────────────────────────────────────────────────
 
 
-def run_adapter(envelope: dict, workdir: str, *, dry_run: bool = False) -> dict:
+def _inject_model(argv: list[str], harness: str, model: str) -> list[str]:
+    """Splice --model <model> into a harness argv without a shell. Placement:
+    pi/claude → right after the binary; opencode → right after `run`."""
+    if harness == "opencode":
+        # argv == ["opencode", "run", ...]
+        return argv[:2] + ["--model", model] + argv[2:]
+    # pi / claude / custom: insert right after the binary token
+    return [argv[0], "--model", model, *argv[1:]]
+
+
+def run_adapter(envelope: dict, workdir: str, *, dry_run: bool = False, model: str | None = None) -> dict:
     """Exec next.llm.argv (no shell) with stdin = concatenated next.inputs.
 
     Writes next.output from captured stdout (never lets the harness write files).
@@ -113,11 +123,16 @@ def run_adapter(envelope: dict, workdir: str, *, dry_run: bool = False) -> dict:
     HARNOTES: claude parses the JSON envelope (subtype/is_error/result); pi
     parses the NDJSON stream for the last assistant message_end; opencode parses
     the JSON event stream; custom takes stdout as-is.
+
+    If `model` is set, --model <model> is spliced into the harness argv
+    (pi/opencode/claude) so Mode 1 can select the model without a spine change.
     """
     nxt = envelope.get("next", {})
     llm = nxt.get("llm", {}) or {}
     argv = llm.get("argv")
     harness = llm.get("harness", "claude")
+    if argv is not None and model:
+        argv = _inject_model(argv, harness, model)
     inputs = nxt.get("inputs", [])
     output = nxt.get("output")
     slot = _slot_from_action(nxt.get("action", ""))
@@ -367,6 +382,7 @@ def drive(
     keep: bool,
     dry_run: bool,
     resume_slug: str | None,
+    model: str | None = None,
     out=sys.stdout,
 ) -> int:
     """Run the full pipeline. Returns 0 on done, 1 on a hard failure."""
@@ -468,7 +484,7 @@ def drive(
                 llm = nxt.get("llm", {}) or {}
                 _print_argv(llm.get("argv"), out)
                 return 0
-            res = run_adapter(env, workdir, dry_run=False)
+            res = run_adapter(env, workdir, dry_run=False, model=model)
             _print_adapter_result(res, out)
             if not res["ok"]:
                 # The spine's verifier decides retry vs human; but if the adapter
@@ -579,6 +595,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--voice", default=None,
                     help="Voice alias or Kokoro id, appended to the tts.py / tts_multivoice.py argv.")
     ap.add_argument("--speed", type=float, default=None, help="TTS speed (appended to the tts argv).")
+    ap.add_argument("--model", default=None,
+                    help="Model id (provider/model) for the pi/opencode/claude harness (spliced into the harness argv).")
     ap.add_argument("--keep", action="store_true", help="Keep intermediates (passes through to assemble).")
     ap.add_argument("--workdir", default=".", help="Working directory for intermediate files.")
     ap.add_argument("--dry-run", action="store_true",
@@ -616,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
         keep=keep,
         dry_run=args.dry_run,
         resume_slug=args.resume,
+        model=args.model,
     )
 
 
