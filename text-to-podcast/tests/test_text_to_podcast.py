@@ -231,6 +231,52 @@ def test_driver_single_voice_happy_path(tmp_path, monkeypatch):
     assert any(c[0] == "claude" for c in fake.calls)
 
 
+class _ChunkedFakeRun(FakeRun):
+    """Like FakeRun but fetch reports needs_chunking=true so the driver exercises
+    the per-chunk reformat loop: chunk -> reformat each chunk -> merge-chunks."""
+
+    def _spine(self, sub, argv):
+        wd = self.workdir
+        if sub == "fetch":
+            (wd / "sm.raw.txt").write_text("para one\n\npara two")
+            return self._env({"slug": "sm", "stage": "raw", "needs_chunking": True,
+                              "next": {"action": "llm-reformat", "prompt": "assets/reformat-prompt.md",
+                                        "inputs": [str(wd / "sm.raw.txt")],
+                                        "output": str(wd / "sm.clean.txt"),
+                                        "command": "podcast.py chunk sm.raw.txt",
+                                        "then": "podcast.py verify sm.raw.txt sm.clean.txt"}})
+        if sub == "chunk":
+            (wd / "sm.raw.001.txt").write_text("para one")
+            (wd / "sm.raw.002.txt").write_text("para two")
+            return self._env({"slug": "sm", "stage": "chunked", "chunks": 2,
+                              "produced": [str(wd / "sm.raw.001.txt"), str(wd / "sm.raw.002.txt")],
+                              "next": {"action": "llm-reformat", "prompt": "assets/reformat-prompt.md",
+                                        "inputs": [str(wd / "sm.raw.001.txt"), str(wd / "sm.raw.002.txt")],
+                                        "outputs": [str(wd / "sm.clean.001.txt"), str(wd / "sm.clean.002.txt")],
+                                        "llm": {"harness": "claude", "argv": _claude_argv("reformat"), "chunked": True},
+                                        "then": "podcast.py merge-chunks sm"}})
+        if sub == "merge-chunks":
+            return self._env({"slug": "sm", "stage": "clean",
+                              "produced": [str(wd / "sm.clean.txt")],
+                              "next": {"action": "done"}})
+        return super()._spine(sub, argv)
+
+
+def test_driver_chunked_reformat_runs_one_adapter_call_per_chunk(tmp_path, monkeypatch):
+    _patch_prereqs(monkeypatch)
+    fake = _ChunkedFakeRun(tmp_path)
+    monkeypatch.setattr(t2p.subprocess, "run", fake)
+    rc = t2p.drive("https://x", workdir=str(tmp_path), harness="claude", llm_command=None,
+                   dialogue=False, voice_map=None, voice=None, speed=None, keep=False,
+                   dry_run=False, resume_slug=None, out=open("/dev/null", "w"))
+    assert rc == 0
+    # one claude adapter call per chunk (the reformat argv is re-rendered per chunk)
+    assert sum(1 for c in fake.calls if c[0] == "claude") == 2
+    # each chunk's clean output was written from captured stdout
+    assert (tmp_path / "sm.clean.001.txt").read_text() == CLEAN_TEXT
+    assert (tmp_path / "sm.clean.002.txt").read_text() == CLEAN_TEXT
+
+
 def test_driver_dry_run_does_not_exec_llm_or_tts(tmp_path, monkeypatch):
     _patch_prereqs(monkeypatch)
     fake = FakeRun(tmp_path)

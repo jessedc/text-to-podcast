@@ -118,6 +118,17 @@ def _resolve_under(path: str | None, workdir: str) -> str | None:
     return str(p)
 
 
+def _resolve_prompt(rel: str | None) -> str:
+    """Resolve a spine prompt ref like 'assets/reformat-prompt.md' to an
+    absolute path under the skill root (the scripts/ parent)."""
+    if not rel:
+        return ""
+    p = Path(rel)
+    if not p.is_absolute():
+        p = SCRIPTS_DIR.parent / p
+    return str(p)
+
+
 def _inject_model(argv: list[str], harness: str, model: str) -> list[str]:
     """Splice --model <model> into a harness argv without a shell. Placement:
     pi/claude → right after the binary; opencode → right after `run`."""
@@ -128,35 +139,27 @@ def _inject_model(argv: list[str], harness: str, model: str) -> list[str]:
     return [argv[0], "--model", model, *argv[1:]]
 
 
-def run_adapter(envelope: dict, workdir: str, *, dry_run: bool = False, model: str | None = None) -> dict:
-    """Exec next.llm.argv (no shell) with stdin = concatenated next.inputs.
+def _exec_adapter(
+    argv: list[str] | None,
+    harness: str,
+    slot: str,
+    inputs: list[str],
+    output: str | None,
+    workdir: str,
+    *,
+    dry_run: bool = False,
+    model: str | None = None,
+) -> dict:
+    """Exec a pre-rendered harness argv (no shell) with stdin = concatenated inputs.
 
-    Writes next.output from captured stdout (never lets the harness write files).
-    Returns {ok, stdout, stderr, subtype}. Per-harness post-processing per
-    HARNOTES: claude parses the JSON envelope (subtype/is_error/result); pi
-    parses the NDJSON stream for the last assistant message_end; opencode parses
-    the JSON event stream; custom takes stdout as-is.
-
-    If `model` is set, --model <model> is spliced into the harness argv
-    (pi/opencode/claude) so Mode 1 can select the model without a spine change.
+    Shared core for single-shot and per-chunk adapter calls. Writes `output`
+    from captured stdout (the safety invariant: the harness never writes files).
+    Returns {ok, stdout, stderr, subtype, [, wrote, returncode]}.
     """
-    nxt = envelope.get("next", {})
-    llm = nxt.get("llm", {}) or {}
-    argv = llm.get("argv")
-    harness = llm.get("harness", "claude")
-    if argv is not None and model:
-        argv = _inject_model(argv, harness, model)
-    inputs = [_resolve_under(i, workdir) for i in nxt.get("inputs", [])]
-    output = _resolve_under(nxt.get("output"), workdir) if nxt.get("output") else None
-    slot = _slot_from_action(nxt.get("action", ""))
-
     if argv is None:
-        return {
-            "ok": False,
-            "stdout": "",
-            "stderr": llm.get("error", "no next.llm.argv available"),
-            "subtype": "missing-argv",
-        }
+        return {"ok": False, "stdout": "", "stderr": "no argv", "subtype": "missing-argv"}
+    if model:
+        argv = _inject_model(argv, harness, model)
 
     # opencode materializes its bundled config into the workdir before exec.
     if harness == "opencode":
@@ -187,6 +190,88 @@ def run_adapter(envelope: dict, workdir: str, *, dry_run: bool = False, model: s
         Path(output).write_text(stdout, encoding="utf-8")
         result["wrote"] = output
     return result
+
+
+def run_adapter(envelope: dict, workdir: str, *, dry_run: bool = False, model: str | None = None) -> dict:
+    """Single-shot: exec next.llm.argv with stdin = concatenated next.inputs.
+
+    Writes next.output from captured stdout (never lets the harness write files).
+    Returns {ok, stdout, stderr, subtype}. Per-harness post-processing per
+    HARNOTES: claude parses the JSON envelope (subtype/is_error/result); pi
+    parses the NDJSON stream for the last assistant message_end; opencode parses
+    the JSON event stream; custom takes stdout as-is.
+
+    If `model` is set, --model <model> is spliced into the harness argv
+    (pi/opencode/claude) so Mode 1 can select the model without a spine change.
+    """
+    nxt = envelope.get("next", {})
+    llm = nxt.get("llm", {}) or {}
+    argv = llm.get("argv")
+    harness = llm.get("harness", "claude")
+    inputs = [_resolve_under(i, workdir) for i in nxt.get("inputs", [])]
+    output = _resolve_under(nxt.get("output"), workdir) if nxt.get("output") else None
+    slot = _slot_from_action(nxt.get("action", ""))
+
+    if argv is None:
+        return {
+            "ok": False,
+            "stdout": "",
+            "stderr": llm.get("error", "no next.llm.argv available"),
+            "subtype": "missing-argv",
+        }
+    return _exec_adapter(argv, harness, slot, inputs, output, workdir,
+                         dry_run=dry_run, model=model)
+
+
+def run_adapter_chunked(
+    envelope: dict,
+    workdir: str,
+    *,
+    dry_run: bool = False,
+    model: str | None = None,
+    llm_command: str | None = None,
+) -> dict:
+    """Per-chunk adapter loop for chunked llm-* slots (reformat / expand).
+
+    The spine renders `next.llm.argv` for the first chunk only (with
+    `chunked: true`); the wrapper re-renders argv per chunk via
+    llm_adapters.render_argv, execs each, and writes each chunk's output. The
+    spine's `then` (merge-chunks / merge-expand) concatenates the results.
+    """
+    nxt = envelope.get("next", {})
+    llm = nxt.get("llm", {}) or {}
+    harness = llm.get("harness", "claude")
+    slot = _slot_from_action(nxt.get("action", ""))
+    inputs = [_resolve_under(i, workdir) for i in nxt.get("inputs", [])]
+    outputs = [_resolve_under(o, workdir) for o in nxt.get("outputs", [])]
+    prompt_abs = _resolve_prompt(nxt.get("prompt"))
+
+    if not inputs or len(inputs) != len(outputs):
+        return {"ok": False, "stdout": "", "stderr": "chunked inputs/outputs mismatch",
+                "subtype": "bad-chunked-envelope"}
+
+    wrote_all: list[str] = []
+    for chunk_in, chunk_out in zip(inputs, outputs):
+        try:
+            argv = llm_adapters.render_argv(
+                harness, slot, prompt_abs, [chunk_in], chunk_out,
+                llm_command=llm_command, workdir=workdir,
+            )
+        except Exception as e:  # render error should not crash the driver
+            return {"ok": False, "stdout": "", "stderr": f"render_argv failed: {e}",
+                    "subtype": "render-error"}
+        res = _exec_adapter(argv, harness, slot, [chunk_in], chunk_out, workdir,
+                            dry_run=dry_run, model=model)
+        if not res["ok"]:
+            # Surface the first failing chunk; the spine's verifier/merge step
+            # downstream reports partial state if needed.
+            res["chunk"] = chunk_in
+            return res
+        if res.get("wrote"):
+            wrote_all.append(res["wrote"])
+    return {"ok": True, "stdout": "", "stderr": "", "subtype": "chunked",
+            "chunks": len(inputs), "wrote": wrote_all[-1] if wrote_all else None,
+            "wrote_all": wrote_all}
 
 
 def _slot_from_action(action: str) -> str:
@@ -524,21 +609,39 @@ def drive(
             _print_cli(command, out, dry_run=dry_run, prefix="[cli] ")
             return 0
         if action and action.startswith("llm-"):
+            llm = nxt.get("llm", {}) or {}
+            # Chunked pre-step: the spine emitted a deterministic chunk command
+            # (e.g. podcast.py chunk) instead of a pre-rendered argv — the raw
+            # text exceeds the chunk threshold. Run it; it re-emits the per-chunk
+            # llm-* envelope with a real llm.argv (chunked: true). This is a
+            # deterministic cli stage, so it runs in dry-run too.
+            if not llm.get("argv") and _is_podcast_cmd(nxt.get("command", "")):
+                env = _step_cli(nxt["command"], slug, workdir, harness, llm_command, out,
+                                dry_run=dry_run, keep=keep, output=output)
+                if env is None:
+                    return 1
+                continue
             if dry_run:
                 # In dry-run the llm-* slot is not exec'd, so its output is never
                 # produced and downstream cli stages (verify/verify-expand) that
                 # depend on it cannot run. Per §8.5, print the rendered argv and stop
                 # (deterministic stages before this point — fetch/ingest/chunk — ran).
-                llm = nxt.get("llm", {}) or {}
                 _print_argv(llm.get("argv"), out)
                 print(f"  (dry-run; full envelope in {Path(workdir) / (slug + '.log.jsonl')})", file=out)
                 return 0
-            res = run_adapter(env, workdir, dry_run=False, model=model)
+            # Chunked multi-input slot (reformat/expand over N chunks): re-render
+            # argv per chunk, exec each, then the spine's `then` merges the outputs.
+            if llm.get("chunked") and len(nxt.get("inputs", [])) > 1:
+                res = run_adapter_chunked(env, workdir, dry_run=False, model=model,
+                                         llm_command=llm_command)
+            else:
+                res = run_adapter(env, workdir, dry_run=False, model=model)
             _print_adapter_result(res, out)
             if not res["ok"]:
                 # The spine's verifier decides retry vs human; but if the adapter
                 # itself failed (missing argv / harness error), surface and stop.
-                print(f"[adapter] failed: {res.get('subtype')}: {res.get('stderr','')[:300]}", file=sys.stderr)
+                detail = (res.get("stderr") or res.get("stdout") or "").strip()
+                print(f"[adapter] failed: {res.get('subtype')}: {detail[:300]}", file=sys.stderr)
                 return 1
             then = nxt.get("then")
             if not then:
@@ -664,9 +767,16 @@ def _print_argv(argv: list[str] | None, out) -> None:
 def _print_adapter_result(res: dict, out) -> None:
     if res.get("ok"):
         wrote = res.get("wrote")
-        print(f"[adapter] ok" + (f" → wrote {_short(wrote)}" if wrote else ""), file=out)
+        chunks = res.get("chunks")
+        extra = f" ({chunks} chunks)" if chunks else ""
+        print(f"[adapter] ok{extra}" + (f" → wrote {_short(wrote)}" if wrote else ""), file=out)
     else:
-        print(f"[adapter] failed: {res.get('subtype')}: {(res.get('stderr') or '')[:160]}", file=out)
+        chunk = res.get("chunk")
+        where = f" (chunk {_short(chunk)})" if chunk else ""
+        # harnesses like claude report is_error in the stdout envelope (stderr is
+        # empty), so surface stdout too — otherwise the real reason is hidden.
+        detail = (res.get("stderr") or res.get("stdout") or "").strip()
+        print(f"[adapter] failed{where}: {res.get('subtype')}: {detail[:160]}", file=out)
 
 
 # ─── CLI ─────────────────────────────────────────────────────────────────
@@ -717,8 +827,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Expand ~ and make absolute so the path survives re-tokenization in the
     # spine's command strings (subprocess does not expand ~; a quoted "~/..."
-    # arg arrives literally).
-    if args.input:
+    # arg arrives literally). Leave URLs untouched — podcast.py classifies them
+    # itself via the ^https?:// scheme, and abspath() would mangle a URL into a
+    # bogus filesystem path like "/cwd/https:/host/path".
+    if args.input and not podcast._URL_SCHEME.match(args.input):
         args.input = os.path.abspath(os.path.expanduser(args.input))
 
     voice_map = None
