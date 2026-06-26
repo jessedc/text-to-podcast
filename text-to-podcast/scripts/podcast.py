@@ -357,6 +357,12 @@ _REQUIRED_TOOLS = [
     ("espeak-ng", "Kokoro phonemization (tts)"),
 ]
 
+# Optional environment variables. Not tools, so they ride in `recommendations`
+# rather than `missing_optional` (which stays about optional *binaries*).
+# Kokoro pulls its model from the HF Hub; without a token huggingface_hub prints
+# "You are sending unauthenticated requests…" and rate-limits downloads.
+_HF_TOKEN_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+
 
 def check_prerequisites(input_kind: str | None = None) -> dict:
     """Probe for the skill's external dependencies at the earliest moment.
@@ -366,7 +372,9 @@ def check_prerequisites(input_kind: str | None = None) -> dict:
     inputs it is omitted so a missing docker does not noise up the plan.
 
     Returns per-tool presence, an ok flag (false only when a required tool is
-    missing), and a brew hint. This is the fail-fast gate plan runs first.
+    missing), a brew hint, and `recommendations` (optional env vars that improve
+    the run — e.g. HF_TOKEN for faster/authenticated Kokoro model downloads).
+    This is the fail-fast gate plan runs first.
     """
     present: list[str] = []
     missing_required: list[dict] = []
@@ -386,6 +394,20 @@ def check_prerequisites(input_kind: str | None = None) -> dict:
                 {"tool": "docker", "why": "URL→PDF fallback (only if web2txt fails)"}
             )
 
+    recommendations: list[dict] = []
+    if not any(os.environ.get(v) for v in _HF_TOKEN_VARS):
+        recommendations.append(
+            {
+                "env": "HF_TOKEN",
+                "why": (
+                    "Kokoro TTS pulls its model from the HF Hub — a token enables "
+                    "higher rate limits + faster downloads and silences the "
+                    "'unauthenticated requests' warning"
+                ),
+                "hint": "export HF_TOKEN=<your huggingface.co access token>",
+            }
+        )
+
     ok = not missing_required
     out: dict = {
         "ok": ok,
@@ -393,6 +415,7 @@ def check_prerequisites(input_kind: str | None = None) -> dict:
         "present": present,
         "missing_required": missing_required,
         "missing_optional": missing_optional,
+        "recommendations": recommendations,
     }
     if missing_required:
         out["hint"] = "brew install " + " ".join(m["tool"] for m in missing_required)
@@ -1925,13 +1948,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = add(
         "check-prereqs",
-        help="Probe for uv/ffmpeg/espeak-ng/docker.",
+        help="Probe for uv/ffmpeg/espeak-ng/docker (+ HF_TOKEN recommendation).",
         description=(
             "Probe for the skill's external dependencies. Required tools (uv, ffmpeg, "
             "espeak-ng) must be present for any path; docker is only checked for URL "
-            "inputs (the web2pdf fallback). Pass an input to classify it first, or run "
-            "with no input to check the full set (docker included as optional). `plan` "
-            "runs this gate automatically; use this command to check independently."
+            "inputs (the web2pdf fallback). Also surfaces an optional HF_TOKEN "
+            "recommendation (Kokoro pulls its model from the HF Hub — a token "
+            "silences the 'unauthenticated requests' warning and speeds downloads). "
+            "Pass an input to classify it first, or run with no input to check the "
+            "full set (docker included as optional). `plan` runs this gate "
+            "automatically; use this command to check independently."
         ),
     )
     s.add_argument(

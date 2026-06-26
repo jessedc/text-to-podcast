@@ -40,7 +40,7 @@ from kokoro import KPipeline
 # Reuse the single-voice script's voice table and alias resolution so the two
 # stay in sync.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tts import SAMPLE_RATE, _fade_edges as fade_edges, resolve_voice  # noqa: E402
+from tts import SAMPLE_RATE, _fade_edges as fade_edges, resolve_voice, KOKORO_REPO_ID  # noqa: E402
 
 TAG_RE = re.compile(r"^\[([A-Za-z0-9_-]+)\]\s*(.*)$", re.DOTALL)
 
@@ -78,7 +78,7 @@ def main() -> int:
     def pipeline_for(voice: str) -> KPipeline:
         lang = voice[0]
         if lang not in pipelines:
-            pipelines[lang] = KPipeline(lang_code=lang)
+            pipelines[lang] = KPipeline(lang_code=lang, repo_id=KOKORO_REPO_ID)
         return pipelines[lang]
 
     short_gap = np.zeros(int(SAMPLE_RATE * 0.35), dtype=np.float32)

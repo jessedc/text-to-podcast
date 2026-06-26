@@ -424,3 +424,28 @@ def test_run_adapter_injects_model_into_pi_call(tmp_path, monkeypatch):
     assert "--model" in captured["argv"]
     assert captured["argv"][captured["argv"].index("--model") + 1] == "ollama/glm-5.2:cloud"
     assert out.read_text() == "OUT"
+
+
+def test_print_prereq_notices_surfaces_hf_token_recommendation():
+    import io
+    buf = io.StringIO()
+    env = {
+        "prerequisites": {
+            "ok": True,
+            "missing_optional": [{"tool": "docker", "why": "URL→PDF fallback"}],
+            "recommendations": [{
+                "env": "HF_TOKEN",
+                "why": "Kokoro pulls its model from the HF Hub — a token silences the warning",
+                "hint": "export HF_TOKEN=<token>",
+            }],
+        },
+        "notices": ["no --voice-map given; defaulted to HOST=female, GUEST=male."],
+    }
+    t2p._print_prereq_notices(env, buf)
+    out = buf.getvalue()
+    assert "[check] optional: docker — URL→PDF fallback" in out
+    assert "[check] set HF_TOKEN:" in out
+    assert "export HF_TOKEN=<token>" in out  # the indented hint
+    assert "[check] no --voice-map given" in out
+
+

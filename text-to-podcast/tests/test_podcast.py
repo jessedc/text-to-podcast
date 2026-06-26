@@ -653,6 +653,32 @@ def test_check_prerequisites_no_input_includes_docker_optional(monkeypatch):
     assert [m["tool"] for m in out["missing_optional"]] == ["docker"]
 
 
+def test_check_prerequisites_recommends_hf_token_when_unset(monkeypatch):
+    monkeypatch.setattr(
+        podcast.shutil, "which", _which_factory(_ALL_TOOLS)
+    )
+    for v in podcast._HF_TOKEN_VARS:
+        monkeypatch.delenv(v, raising=False)
+    out = podcast.check_prerequisites("url")
+    recs = [r for r in out["recommendations"] if r.get("env") == "HF_TOKEN"]
+    assert recs, "expected an HF_TOKEN recommendation when no token is set"
+    assert recs[0]["hint"]
+    # it's a recommendation, not a missing tool — must not block or noise up the tool lists
+    assert out["ok"] is True
+    assert out["missing_required"] == []
+    assert "HF_TOKEN" not in [m["tool"] for m in out["missing_optional"]]
+
+
+def test_check_prerequisites_no_hf_token_recommendation_when_set(monkeypatch):
+    monkeypatch.setattr(
+        podcast.shutil, "which", _which_factory(_ALL_TOOLS)
+    )
+    monkeypatch.setenv("HF_TOKEN", "hf_xxx")
+    out = podcast.check_prerequisites("url")
+    assert not [r for r in out["recommendations"] if r.get("env") == "HF_TOKEN"]
+
+
+
 # ─── plan ─────────────────────────────────────────────────────────────────
 
 

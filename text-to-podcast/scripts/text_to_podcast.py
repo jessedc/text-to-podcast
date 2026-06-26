@@ -535,9 +535,11 @@ def drive(
         slug = env.get("slug")
         if not env.get("next"):
             _print_envelope(env, out, dry_run=dry_run, prefix="[plan] ")
+            _print_prereq_notices(env, out)
             return 0 if env.get("ok", True) else 1
         log_path = Path(workdir) / (slug + ".log.jsonl")
         print(f"[plan] {slug}  input={env.get('input_type')}  stages={len(env.get('stages', []))}  → {log_path}", file=out)
+        _print_prereq_notices(env, out)
         # plan's next is the first cli command; step into the loop with a cli action.
         env = {"slug": slug, "stage": "plan", "next": env["next"]}
         printed_current = True  # plan header above already covers the synth env
@@ -695,6 +697,25 @@ def _exec_leaf(command: str) -> int:
 
 
 # ─── printing ───────────────────────────────────────────────────────────
+
+
+def _print_prereq_notices(env: dict, out) -> None:
+    """Surface the plan's prerequisites + notices so the user acts on them.
+
+    The spine already gates on *missing required* tools (emits a `human` next
+    with a brew hint), but optional tools, env-var recommendations (e.g.
+    HF_TOKEN), and non-blocking notices would otherwise be buried in the JSON
+    log. Print them as `[check]` lines right under the plan header.
+    """
+    prereqs = env.get("prerequisites") or {}
+    for m in prereqs.get("missing_optional", []):
+        print(f"[check] optional: {m.get('tool', '?')} — {m.get('why', '')}", file=out)
+    for r in prereqs.get("recommendations", []):
+        print(f"[check] set {r.get('env', '?')}: {r.get('why', '')}", file=out)
+        if r.get("hint"):
+            print(f"        {r['hint']}", file=out)
+    for n in env.get("notices", []) or []:
+        print(f"[check] {n}", file=out)
 
 
 def _short(path) -> str:
