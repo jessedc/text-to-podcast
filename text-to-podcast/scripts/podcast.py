@@ -47,6 +47,7 @@ import datetime as _dt
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -887,7 +888,9 @@ def pick_tts_source(slug: str, dir_: str | os.PathLike = ".") -> dict:
     }
 
 
-def finalize_metadata(meta_json: str, slug: str, dir_: str | os.PathLike = ".") -> dict:
+def finalize_metadata(
+    meta_json: str, slug: str, dir_: str | os.PathLike = ".", *, output: str | None = None
+) -> dict:
     """Validate + fix LLM metadata: empty date ⇒ today, long description ⇒ file.
 
     Returns the corrected metadata and the `wav2m4a.py` argv (without invoking
@@ -906,13 +909,14 @@ def finalize_metadata(meta_json: str, slug: str, dir_: str | os.PathLike = ".") 
         p.desc.write_text(desc, encoding="utf-8")
         description_file = str(p.desc)
 
+    m4a_path = str(Path(output).expanduser() if output else p.m4a)
     argv = [
         "uv",
         "run",
         "--script",
         str(SCRIPTS_DIR / "wav2m4a.py"),
         str(p.wav),
-        str(p.m4a),
+        m4a_path,
         "--title",
         title,
         "--artist",
@@ -934,6 +938,7 @@ def finalize_metadata(meta_json: str, slug: str, dir_: str | os.PathLike = ".") 
             "date": iso_date,
         },
         "description_file": description_file,
+        "m4a": m4a_path,
         "wav2m4a_argv": argv,
         "next": {"action": "cli", "command": f"podcast.py assemble {slug}"},
     }
@@ -1514,8 +1519,11 @@ def assemble(
     keep: bool = False,
     dir_: str | os.PathLike = ".",
     runner=subprocess.run,
+    output: str | None = None,
 ) -> dict:
-    """Run wav2m4a with finalized metadata, then clean up intermediates."""
+    """Run wav2m4a with finalized metadata, then clean up intermediates.
+
+    `output` overrides the final .m4a path (default: <dir>/<slug>.m4a)."""
     p = paths(slug, dir_)
     mp = Path(meta_path) if meta_path else p.meta
     if not mp.exists():
@@ -1525,7 +1533,7 @@ def assemble(
             reason=f"metadata not found at {mp}",
             hint="write the LLM metadata JSON there (or pass --meta PATH)",
         )
-    finalized = finalize_metadata(mp.read_text(encoding="utf-8"), slug, dir_)
+    finalized = finalize_metadata(mp.read_text(encoding="utf-8"), slug, dir_, output=output)
     # persist the corrected metadata for traceability
     p.meta.write_text(json.dumps(finalized["metadata"], indent=2), encoding="utf-8")
 
@@ -1541,10 +1549,11 @@ def assemble(
             reason=f"wav2m4a exited {r.returncode}",
             stderr=(r.stderr or ""),
         )
+    m4a_path = Path(finalized["m4a"])
     deleted: list[str] = []
     if not keep:
         for f in p.intermediates():
-            if f == p.m4a:
+            if f == p.m4a or f == m4a_path:
                 continue
             try:
                 f.unlink()
@@ -1554,7 +1563,7 @@ def assemble(
     return {
         "slug": slug,
         "stage": "done",
-        "produced": [str(p.m4a)],
+        "produced": [str(m4a_path)],
         "kept_intermediates": keep,
         "deleted": deleted,
         "next": {"action": "done"},
@@ -1611,9 +1620,9 @@ def plan(
             "name": "fetch-or-ingest",
             "kind": "cli",
             "command": (
-                f"podcast.py fetch {input_arg}"
+                f"podcast.py fetch {shlex.quote(input_arg)}"
                 if kind == "url"
-                else f"podcast.py ingest {input_arg}"
+                else f"podcast.py ingest {shlex.quote(input_arg)}"
             ),
             "output": str(p.raw),
         },
@@ -2141,6 +2150,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument(
         "--keep", action="store_true", help="Keep intermediate files after encoding."
     )
+    s.add_argument(
+        "-o", "--output", default=None,
+        help="Final .m4a path (default: <dir>/<slug>.m4a). Relative paths resolve against CWD.",
+    )
 
     return ap
 
@@ -2211,7 +2224,7 @@ def main(argv: list[str] | None = None) -> int:
         mp = args.meta or str(paths(args.slug, d).meta)
         return E(finalize_metadata(Path(mp).read_text(encoding="utf-8"), args.slug, d))
     if args.cmd == "assemble":
-        return E(assemble(args.slug, args.meta, args.keep, d))
+        return E(assemble(args.slug, args.meta, args.keep, d, output=args.output))
     ap.print_help(sys.stderr)
     return 2
 

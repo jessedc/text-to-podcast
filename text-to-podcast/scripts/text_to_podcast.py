@@ -424,6 +424,7 @@ def drive(
     dry_run: bool,
     resume_slug: str | None,
     model: str | None = None,
+    output: str | None = None,
     out=sys.stdout,
 ) -> int:
     """Run the full pipeline. Returns 0 on done, 1 on a hard failure."""
@@ -435,6 +436,7 @@ def drive(
             return 1
         slug = env.get("slug", resume_slug)
         print(f"[resume] re-entering at stage={env.get('stage')} action={env.get('next',{}).get('action')}", file=out)
+        printed_current = False
     else:
         plan_args = ["plan", input_arg]
         if dialogue:
@@ -446,11 +448,14 @@ def drive(
             plan_args += ["--llm-command", llm_command]
         env = _run_podcast(plan_args, workdir)
         slug = env.get("slug")
-        _print_envelope(env, out, dry_run=dry_run)
         if not env.get("next"):
+            _print_envelope(env, out, dry_run=dry_run, prefix="[plan] ")
             return 0 if env.get("ok", True) else 1
+        log_path = Path(workdir) / (slug + ".log.jsonl")
+        print(f"[plan] {slug}  input={env.get('input_type')}  stages={len(env.get('stages', []))}  → {log_path}", file=out)
         # plan's next is the first cli command; step into the loop with a cli action.
         env = {"slug": slug, "stage": "plan", "next": env["next"]}
+        printed_current = True  # plan header above already covers the synth env
 
     # 2. Loop on next.action.
     steps = 0
@@ -462,13 +467,17 @@ def drive(
             return 1
         nxt = env.get("next", {}) or {}
         action = nxt.get("action")
+        # Print one concise line per envelope here; the full envelope is already
+        # persisted to <slug>.log.jsonl by the spine. Skip the tts-leaf routing
+        # env (its command is printed by the tts branch after voice/speed rewrite).
+        if not printed_current and not (action == "cli" and _is_leaf_tts_cmd(nxt.get("command", ""))):
+            _print_envelope(env, out, dry_run=dry_run)
+        printed_current = False
         if action == "done":
             if harness == "opencode" and not keep:
                 cleanup_opencode_bundle(workdir)
-            _print_envelope(env, out, dry_run=False, prefix="[done] ")
             return 0
         if action == "human":
-            _print_envelope(env, out, dry_run=dry_run, prefix="[human] ")
             if dry_run:
                 return 0
             hint = nxt.get("hint") or nxt.get("note") or "human intervention required"
@@ -483,10 +492,9 @@ def drive(
             then = nxt.get("then") or nxt.get("command")
             if not then:
                 return 0
-            env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=dry_run, keep=keep)
+            env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=dry_run, keep=keep, output=output)
             if env is None:
                 return 1
-            _print_envelope(env, out, dry_run=dry_run)
             continue
         if action == "cli":
             command = nxt.get("command", "")
@@ -496,29 +504,26 @@ def drive(
                 _print_cli(command, out, dry_run=dry_run, prefix="[tts] ")
                 if dry_run:
                     # skip the tts exec; run next.then to keep advancing deterministic stages
-                    env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=True, keep=keep) if then else None
+                    env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=True, keep=keep, output=output) if then else None
                 else:
                     rc = _exec_leaf(command)
                     if rc != 0:
                         print(f"[tts] leaf command exited {rc}", file=sys.stderr)
                         return 1
-                    env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=dry_run, keep=keep) if then else None
+                    env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=dry_run, keep=keep, output=output) if then else None
                 if env is None:
                     # nothing to run after tts; pipeline should have routed to metadata
                     return 0
-                _print_envelope(env, out, dry_run=dry_run)
                 continue
             if _is_podcast_cmd(command):
-                env = _step_cli(command, slug, workdir, harness, llm_command, out, dry_run=dry_run, keep=keep)
+                env = _step_cli(command, slug, workdir, harness, llm_command, out, dry_run=dry_run, keep=keep, output=output)
                 if env is None:
                     return 1
-                _print_envelope(env, out, dry_run=dry_run)
                 continue
             # unknown cli command (e.g. a comment line) — print and stop
             _print_cli(command, out, dry_run=dry_run, prefix="[cli] ")
             return 0
         if action and action.startswith("llm-"):
-            _print_envelope(env, out, dry_run=dry_run, prefix="[llm] ")
             if dry_run:
                 # In dry-run the llm-* slot is not exec'd, so its output is never
                 # produced and downstream cli stages (verify/verify-expand) that
@@ -526,6 +531,7 @@ def drive(
                 # (deterministic stages before this point — fetch/ingest/chunk — ran).
                 llm = nxt.get("llm", {}) or {}
                 _print_argv(llm.get("argv"), out)
+                print(f"  (dry-run; full envelope in {Path(workdir) / (slug + '.log.jsonl')})", file=out)
                 return 0
             res = run_adapter(env, workdir, dry_run=False, model=model)
             _print_adapter_result(res, out)
@@ -537,14 +543,12 @@ def drive(
             then = nxt.get("then")
             if not then:
                 return 0
-            env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=False, keep=keep)
+            env = _step_cli(then, slug, workdir, harness, llm_command, out, dry_run=False, keep=keep, output=output)
             if env is None:
                 return 1
-            _print_envelope(env, out, dry_run=dry_run)
             continue
         # unknown action
         print(f"[unknown action] {action!r}", file=sys.stderr)
-        _print_envelope(env, out, dry_run=dry_run, prefix="[unknown] ")
         return 1
 
 
@@ -558,6 +562,7 @@ def _step_cli(
     *,
     dry_run: bool,
     keep: bool = False,
+    output: str | None = None,
 ) -> dict | None:
     """Run a podcast.py cli step and return its envelope."""
     if not command:
@@ -568,10 +573,11 @@ def _step_cli(
     tokens = _cmd_tokens(command) + ["--dir", workdir, "--llm", harness]
     if llm_command:
         tokens += ["--llm-command", llm_command]
-    if keep and " assemble " in f" {command} ":
-        tokens += ["--keep"]
-    if dry_run:
-        _print_cli(" ".join(shlex.quote(t) for t in tokens), out, dry_run=True, prefix="[cli] ")
+    if " assemble " in f" {command} ":
+        if keep:
+            tokens += ["--keep"]
+        if output:
+            tokens += ["--output", os.path.abspath(os.path.expanduser(output))]
     r = subprocess.run(tokens, capture_output=True, text=True)
     if not _looks_like_envelope(r.stdout):
         print(f"[cli] non-JSON output from {command}:\n{r.stdout[:300]}\n--stderr--\n{r.stderr[:300]}", file=sys.stderr)
@@ -588,8 +594,46 @@ def _exec_leaf(command: str) -> int:
 # ─── printing ───────────────────────────────────────────────────────────
 
 
+def _short(path) -> str:
+    """Basename of a path (full paths live in the persisted log)."""
+    return os.path.basename(str(path)) if path else ""
+
+
 def _print_envelope(env: dict, out, *, dry_run: bool = False, prefix: str = "") -> None:
-    print(f"{prefix}{json.dumps(env, ensure_ascii=False)}", file=out)
+    """One-line progress summary. The full envelope is already appended to
+    <slug>.log.jsonl by the spine, so stdout stays terse."""
+    nxt = env.get("next", {}) or {}
+    action = nxt.get("action", "")
+    tag = prefix.strip() or f"[{env.get('stage') or action or '?'}]"
+    bits: list[str] = []
+
+    produced = env.get("produced")
+    if produced:
+        bits.append("+ " + ", ".join(_short(p) for p in produced))
+    if env.get("word_count") is not None:
+        bits.append(f"{env['word_count']} words")
+    if env.get("needs_chunking"):
+        bits.append("chunked")
+
+    if action.startswith("llm-"):
+        ins = ", ".join(_short(i) for i in nxt.get("inputs", []))
+        outp = _short(nxt.get("output"))
+        harness = (nxt.get("llm") or {}).get("harness", "")
+        bits.append(f"{ins} → {outp}" + (f" ({harness})" if harness else ""))
+    elif action == "cli":
+        bits.append(nxt.get("command", ""))
+    elif action == "human":
+        bits.append(nxt.get("hint") or nxt.get("note") or "intervention required")
+    elif action == "done":
+        if produced:
+            bits = ["+ " + ", ".join(_short(p) for p in produced)]
+        elif nxt.get("output"):
+            bits.append("→ " + _short(nxt.get("output")))
+
+    line = f"{tag} {' '.join(bits)}".rstrip()
+    if dry_run:
+        line += "  (dry-run)"
+    print(line, file=out)
 
 
 def _print_cli(command: str, out, *, dry_run: bool, prefix: str = "") -> None:
@@ -598,17 +642,31 @@ def _print_cli(command: str, out, *, dry_run: bool, prefix: str = "") -> None:
 
 
 def _print_argv(argv: list[str] | None, out) -> None:
+    """Terse harness summary; the full argv (with system prompt) is in the log."""
     if argv is None:
         print("  llm.argv: <none>", file=out)
         return
-    print("  llm.argv: " + " ".join(shlex.quote(a) for a in argv), file=out)
+    binary = argv[0] if argv else "?"
+    model = None
+    for i, a in enumerate(argv):
+        if a == "--model" and i + 1 < len(argv):
+            model = argv[i + 1]
+    desc = binary
+    if model:
+        desc += f" --model {model}"
+    # show the @input file refs (pi) or trailing inputs without dumping prompts
+    tail = [a for a in argv if str(a).startswith("@")]
+    if tail:
+        desc += "  inputs: " + " ".join(tail)
+    print(f"  llm.argv: {desc}", file=out)
 
 
 def _print_adapter_result(res: dict, out) -> None:
-    short = {k: v for k, v in res.items() if k not in ("stderr",)}
-    if res.get("stderr"):
-        short["stderr_preview"] = res["stderr"][:200]
-    print(f"[adapter] {json.dumps(short, ensure_ascii=False)}", file=out)
+    if res.get("ok"):
+        wrote = res.get("wrote")
+        print(f"[adapter] ok" + (f" → wrote {_short(wrote)}" if wrote else ""), file=out)
+    else:
+        print(f"[adapter] failed: {res.get('subtype')}: {(res.get('stderr') or '')[:160]}", file=out)
 
 
 # ─── CLI ─────────────────────────────────────────────────────────────────
@@ -641,6 +699,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", default=None,
                     help="Model id (provider/model) for the pi/opencode/claude harness (spliced into the harness argv).")
     ap.add_argument("--keep", action="store_true", help="Keep intermediates (passes through to assemble).")
+    ap.add_argument("-o", "--output", default=None,
+                    help="Final .m4a path (default: <workdir>/<slug>.m4a). Passed through to assemble.")
     ap.add_argument("--workdir", default=".", help="Working directory for intermediate files.")
     ap.add_argument("--dry-run", action="store_true",
                     help="Print envelopes + next.llm.argv without exec'ing llm-* or tts; deterministic cli stages still run.")
@@ -654,6 +714,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.resume is None and not args.input:
         ap.error("input is required (unless --resume <slug> is given)")
+
+    # Expand ~ and make absolute so the path survives re-tokenization in the
+    # spine's command strings (subprocess does not expand ~; a quoted "~/..."
+    # arg arrives literally).
+    if args.input:
+        args.input = os.path.abspath(os.path.expanduser(args.input))
 
     voice_map = None
     if args.voice_map:
@@ -678,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         resume_slug=args.resume,
         model=args.model,
+        output=args.output,
     )
 
 
