@@ -496,6 +496,51 @@ def test_verify_expand_per_chunk_failure_narrows_to_chunk(tmp_path):
     assert out["next"]["output"] == str(p.tts_chunk(1))
 
 
+def test_verify_expand_short_unit_suffix_does_not_explain_real_words(tmp_path):
+    # Regression: "systems" and "problems" both end in "ms". With bare endswith
+    # matching, the ms→milliseconds entry explained their deletion outright.
+    clean = "Our systems handle problems at 35ms latency.\n\nA second paragraph of text."
+    tts = "Our handle at 35 milliseconds latency.\n\nA second paragraph of text."
+    _write_clean_and_tts(tmp_path, clean, tts)
+    out = podcast.verify_expand("x", dir_=tmp_path)
+    assert out["ok"] is False
+    assert "systems" in out["reason"] or "problems" in out["reason"]
+
+
+def test_verify_expand_glued_unit_still_explained(tmp_path):
+    # The shape the endswith rule exists for must keep working.
+    clean = "Draw 190GW, store 4TB, respond in 35ms.\n\nA second paragraph of text."
+    tts = (
+        "Draw 190 gigawatts, store 4 terabytes, respond in 35 milliseconds."
+        "\n\nA second paragraph of text."
+    )
+    _write_clean_and_tts(tmp_path, clean, tts)
+    out = podcast.verify_expand("x", dir_=tmp_path)
+    assert out["ok"] is True
+
+
+def test_verify_expand_plural_of_initialism_still_explained(tmp_path):
+    clean = "Presigned URLs served from CDNs.\n\nA second paragraph of text."
+    tts = "Presigned u.r.l.s served from c.d.n.s.\n\nA second paragraph of text."
+    _write_clean_and_tts(tmp_path, clean, tts)
+    out = podcast.verify_expand("x", dir_=tmp_path)
+    assert out["ok"] is True
+
+
+def test_allowlist_relates_shapes():
+    assert podcast._allowlist_relates("190gw", "gw")      # numeric-glued unit
+    assert podcast._allowlist_relates("35ms", "ms")
+    assert podcast._allowlist_relates("urls", "url")      # plural
+    assert podcast._allowlist_relates("https", "http")
+    assert podcast._allowlist_relates("fifo", "fifo")     # identity
+    # the collisions that made the gate fail open
+    assert not podcast._allowlist_relates("systems", "ms")
+    assert not podcast._allowlist_relates("problems", "ms")
+    assert not podcast._allowlist_relates("algorithms", "ms")
+    assert not podcast._allowlist_relates("uses", "us")   # short-from plural
+    assert not podcast._allowlist_relates("identify", "id")
+
+
 def test_load_expand_allowlist_malformed_raises(tmp_path):
     bad = tmp_path / "bad.json"
     bad.write_text("{not json")

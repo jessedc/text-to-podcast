@@ -571,6 +571,38 @@ def _line_of(text: str, idx: int) -> int:
     return text.count("\n", 0, idx) + 1
 
 
+def _allowlist_relates(token: str, frm: str) -> bool:
+    """Whether `token` is an allowlist `from` form, or a shape built from one.
+
+    Bare startswith/endswith is far too loose for short `from` tokens: the
+    ms→milliseconds entry would otherwise "explain" the deletion of `systems`,
+    `problems`, `algorithms`, `terms` and `forms`, all of which end in "ms" —
+    failing open on some of the most common words in a systems document.
+
+    Only two shapes are real:
+      * a plural of the from form  — "URLs" from "URL", "CDNs" from "CDN";
+      * a numeric literal glued to a unit — "190gw" from "GW", "35ms" from "ms".
+
+    The plural rule requires len(frm) >= CONTENT_TOKEN_MIN_LEN, because shorter
+    entries are never checked as tokens in their own right and their "plurals"
+    collide with ordinary words: `us` (microseconds) would match `uses`, and
+    `ai` would match `ais`.
+    """
+    if token == frm:
+        return True
+    if (
+        len(frm) >= CONTENT_TOKEN_MIN_LEN
+        and token.startswith(frm)
+        and token[len(frm):] in ("s", "es")
+    ):
+        return True
+    if token.endswith(frm):
+        prefix = token[: -len(frm)]
+        if prefix and prefix.isdigit():
+            return True
+    return False
+
+
 def verify_expand_check(clean: str, tts: str, allowlist: dict) -> tuple[bool, str]:
     """Run the §6 content-preservation predicate. Returns (ok, reason).
 
@@ -601,12 +633,12 @@ def verify_expand_check(clean: str, tts: str, allowlist: dict) -> tuple[bool, st
     for token in sorted(clean_tokens):
         if token in tts_token_set:
             continue
-        # Explained if an allowlist `from` relates to this token (the token IS the
-        # from form, or it is a number/symbol glued to one, e.g. "190gw" endswith
-        # "gw") and one of that entry's `to` forms appears anywhere in tts.
+        # Explained if an allowlist `from` relates to this token (see
+        # _allowlist_relates) and one of that entry's `to` forms appears
+        # anywhere in tts.
         explained = False
         for frm, tos in allowlist.items():
-            if not (token == frm or token.startswith(frm) or token.endswith(frm)):
+            if not _allowlist_relates(token, frm):
                 continue
             if any(t in tts_lower for t in tos):
                 explained = True

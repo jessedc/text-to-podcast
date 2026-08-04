@@ -28,7 +28,12 @@
         {"from": "mph", "to": ["miles per hour"]},
         {"from": "kbps", "to": ["kilobits per second"]},
         {"from": "Mbps", "to": ["megabits per second"]},
-        {"from": "Gbps", "to": ["gigabits per second"]}
+        {"from": "Gbps", "to": ["gigabits per second"]},
+        {"from": "Tbps", "to": ["terabits per second"]},
+        {"from": "PB", "to": ["petabytes"]},
+        {"from": "GiB", "to": ["gibibytes"]},
+        {"from": "MiB", "to": ["mebibytes"]},
+        {"from": "TiB", "to": ["tebibytes"]}
       ]
     },
     {
@@ -42,9 +47,14 @@
         {"from": "MoM", "to": ["month over month"]},
         {"from": "QoQ", "to": ["quarter over quarter"]},
         {"from": "WoW", "to": ["week over week"]},
+        {"from": "H1", "to": ["the first half"]},
+        {"from": "H2", "to": ["the second half"]},
+        {"from": "FY", "to": ["fiscal year"]},
+        {"from": "EOY", "to": ["end of year"]},
+        {"from": "EOD", "to": ["end of day"]},
         {"from": "KPI", "to": ["key performance indicator"]},
         {"from": "ROI", "to": ["return on investment"]},
-        {"from": "API", "to": ["API"]},
+        {"from": "API", "to": ["A.P.I.", "API"]},
         {"from": "PDF", "to": ["PDF"]},
         {"from": "CEO", "to": ["CEO"]},
         {"from": "CFO", "to": ["CFO"]},
@@ -72,6 +82,33 @@
         {"from": "NASA", "to": ["N.A.S.A.", "NASA"]},
         {"from": "FIFO", "to": ["F.I.F.O.", "first in first out"]},
         {"from": "LIFO", "to": ["L.I.F.O.", "last in first out"]}
+      ]
+    },
+    {
+      "name": "initialisms-tech",
+      "note": "Spelled-out forms for technical initialisms. Acronyms already pronounced as words (REST, CRUD, ACID, JSON) need no entry — leaving them untouched passes verification. FAANG is listed because the desired reading is 'fang', not letter-by-letter.",
+      "pairs": [
+        {"from": "URL", "to": ["u.r.l."]},
+        {"from": "CDN", "to": ["c.d.n."]},
+        {"from": "HTTP", "to": ["h.t.t.p."]},
+        {"from": "SSE", "to": ["s.s.e."]},
+        {"from": "SQL", "to": ["s.q.l.", "sequel"]},
+        {"from": "AWS", "to": ["a.w.s."]},
+        {"from": "DNS", "to": ["d.n.s."]},
+        {"from": "TCP", "to": ["t.c.p."]},
+        {"from": "UDP", "to": ["u.d.p."]},
+        {"from": "TLS", "to": ["t.l.s."]},
+        {"from": "RPC", "to": ["r.p.c."]},
+        {"from": "SDK", "to": ["s.d.k."]},
+        {"from": "TTL", "to": ["t.t.l."]},
+        {"from": "LRU", "to": ["l.r.u."]},
+        {"from": "ETL", "to": ["e.t.l."]},
+        {"from": "OLTP", "to": ["o.l.t.p."]},
+        {"from": "OLAP", "to": ["o.l.a.p."]},
+        {"from": "QPS", "to": ["q.p.s.", "queries per second"]},
+        {"from": "RPS", "to": ["r.p.s.", "requests per second"]},
+        {"from": "IOPS", "to": ["i.o.p.s.", "input output operations per second"]},
+        {"from": "FAANG", "to": ["fang"]}
       ]
     }
   ]
