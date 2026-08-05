@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,18 @@ from kokoro import KPipeline
 
 
 SAMPLE_RATE = 24_000
+
+# Kokoro's model definition triggers two noisy torch warnings on every load
+# (an LSTM dropout=0.2/num_layers=1 mismatch and the deprecated
+# torch.nn.utils.weight_norm). They come from third-party library code we
+# can't change, so silence them at import time — they carry no information
+# for the user. Do this before KPipeline is constructed below.
+warnings.filterwarnings("ignore", message="dropout option adds dropout after all but last recurrent layer")
+warnings.filterwarnings("ignore", message="`torch.nn.utils.weight_norm` is deprecated")
+
+# The model repo on the HF Hub. Passing it explicitly silences the kokoro
+# package's "WARNING: Defaulting repo_id to hexgrad/Kokoro-82M" print.
+KOKORO_REPO_ID = "hexgrad/Kokoro-82M"
 
 VOICES = [
     # American English — female
@@ -109,7 +122,7 @@ def synth(text: str, voice: str, speed: float):
     """Yield audio segments one paragraph at a time so the caller can write
     them to disk incrementally — an hour of float32 audio is ~350 MB, too much
     to accumulate in memory for book-length inputs."""
-    pipeline = KPipeline(lang_code=voice[0])  # 'a' = American English, 'b' = British, etc.
+    pipeline = KPipeline(lang_code=voice[0], repo_id=KOKORO_REPO_ID)  # 'a' = American English, 'b' = British, etc.
     # Split on blank lines so very long inputs don't blow up in one go.
     # Within a paragraph, collapse single newlines to spaces — PDF extraction
     # hard-wraps mid-sentence and Kokoro otherwise reads those as pauses.
