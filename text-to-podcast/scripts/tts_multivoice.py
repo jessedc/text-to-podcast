@@ -40,7 +40,13 @@ from kokoro import KPipeline
 # Reuse the single-voice script's voice table and alias resolution so the two
 # stay in sync.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tts import SAMPLE_RATE, _fade_edges as fade_edges, resolve_voice, KOKORO_REPO_ID  # noqa: E402
+from tts import (  # noqa: E402
+    SAMPLE_RATE,
+    _fade_edges as fade_edges,
+    resolve_voice,
+    KOKORO_REPO_ID,
+    strip_markdown,
+)
 
 TAG_RE = re.compile(r"^\[([A-Za-z0-9_-]+)\]\s*(.*)$", re.DOTALL)
 
@@ -98,6 +104,9 @@ def main() -> int:
             else:
                 tag, text, voice = "", para, default_voice
             text = " ".join(text.split())
+            # Strip markdown from the spoken text so Kokoro never reads "#" as
+            # "hash" or "*" as "asterisk" (same guard as tts.py).
+            text = strip_markdown(text)
             if not text:
                 continue
             print(f"[{i}/{len(paras)}] ({tag or '-'}/{voice}) {text[:55]}{'…' if len(text) > 55 else ''}",

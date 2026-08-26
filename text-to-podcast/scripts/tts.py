@@ -20,6 +20,7 @@ f=female, m=male.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import warnings
 from pathlib import Path
@@ -104,6 +105,53 @@ def _fade_edges(audio: np.ndarray, fade_ms: float = 15.0) -> np.ndarray:
     return out
 
 
+# Markdown syntax that must not reach the synthesizer. Kokoro reads the literal
+# punctuation, so a "# Heading" becomes "hash heading" and a "*" becomes
+# "asterisk". The reformat/expand LLM slots normally remove these, but markdown
+# files can slip through, so strip deterministically at the TTS boundary. The
+# strip is conservative: it drops the formatting markers but keeps the words,
+# so prose is preserved and the content-preservation gates upstream are unaffected.
+_MD_CODE_SPAN = re.compile(r"`{1,3}([^`]*?)`{1,3}")
+_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_MD_HEADING = re.compile(r"^#{1,6}\s+", re.MULTILINE)
+_MD_QUOTE = re.compile(r"^>\s?", re.MULTILINE)
+_MD_BULLET = re.compile(r"^\s*[-*+]\s+", re.MULTILINE)
+_MD_ORDERED = re.compile(r"^\s*\d+[.)]\s+", re.MULTILINE)
+_MD_RULE = re.compile(r"^[ \t]*([-*_])\1{2,}[ \t]*$", re.MULTILINE)
+_MD_EMPHASIS = re.compile(r"\*\*\*([^*]+)\*\*\*")
+_MD_BOLD_STAR = re.compile(r"\*\*([^*]+)\*\*")
+_MD_EM_STAR = re.compile(r"\*([^*]+)\*")
+_MD_BOLD_UNDER = re.compile(r"__([^_]+)__")
+_MD_EM_UNDER = re.compile(r"_([^_]+)_")
+_MD_STRIKE = re.compile(r"~~([^~]+)~~")
+_MD_HTML = re.compile(r"<[^>]+>")
+
+
+def strip_markdown(text: str) -> str:
+    """Remove markdown formatting tokens so TTS doesn't read them aloud.
+
+    Handles headings, emphasis/bold/italic (star and underscore), inline code,
+    links and images (keeping the link/image label text), bullet and ordered
+    list markers, blockquotes, horizontal rules, strikethrough, and HTML tags.
+    Markers are dropped but the words are kept.
+    """
+    text = _MD_CODE_SPAN.sub(r"\1", text)  # `code` -> code
+    text = _MD_IMAGE.sub(r"\1", text)      # ![alt](url) -> alt
+    text = _MD_LINK.sub(r"\1", text)       # [text](url) -> text
+    text = _MD_HEADING.sub("", text)        # #,##,... Heading -> Heading
+    text = _MD_QUOTE.sub("", text)          # > text -> text
+    text = _MD_BULLET.sub("", text)         # - / * / + item -> item
+    text = _MD_ORDERED.sub("", text)        # 1. item -> item
+    text = _MD_RULE.sub("", text)           # --- / *** / ___ -> (blank)
+    # Emphasis must be stripped longest-first so **bold** isn't eaten by *em*.
+    for pat in (_MD_EMPHASIS, _MD_BOLD_STAR, _MD_EM_STAR,
+                _MD_BOLD_UNDER, _MD_EM_UNDER, _MD_STRIKE):
+        text = pat.sub(r"\1", text)
+    text = _MD_HTML.sub("", text)           # <b>text</b> -> text
+    return text
+
+
 def _is_heading(para: str) -> bool:
     # A line with no sentence-final punctuation that is either short (the
     # reformat prompt's 1-10 word heading rule) or title-cased — some authors
@@ -132,6 +180,10 @@ def synth(text: str, voice: str, speed: float):
 
     started = False
     for i, para in enumerate(paragraphs, 1):
+        # Strip markdown first so Kokoro never reads "#" as "hash" or "*" as
+        # "asterisk". The heading check runs on the stripped text too, so a
+        # "## Welcome" heading still gets its longer pause as "Welcome".
+        para = strip_markdown(para)
         print(f"[{i}/{len(paragraphs)}] {para[:60]}{'…' if len(para) > 60 else ''}", file=sys.stderr)
         # Concatenate this paragraph's chunks into one continuous span, then fade
         # only its outer edges. The intra-paragraph chunks are meant to be
